@@ -139,15 +139,21 @@ export function ToastStack({ compact = false }: { compact?: boolean }) {
           className={cn(
             "toast flex items-center gap-2 rounded-lg border shadow-2xl backdrop-blur-md",
             compact
-              ? "pointer-events-none px-2.5 py-1.5"
+              ? `mini-toast mini-toast-${toast.kind} pointer-events-none px-2.5 py-1.5`
               : "pointer-events-auto items-start gap-2.5 px-3 py-2.5",
-            toast.kind === "success" && "border-emerald-400/25 bg-[#111c19]/95",
-            toast.kind === "error" && "border-red-400/25 bg-[#1d1215]/95",
-            toast.kind === "info" && "border-white/12 bg-[#191d26]/95",
+            !compact && toast.kind === "success" && "border-emerald-400/25 bg-[#111c19]/95",
+            !compact && toast.kind === "error" && "border-red-400/25 bg-[#1d1215]/95",
+            !compact && toast.kind === "info" && "border-white/12 bg-[#191d26]/95",
           )}
         >
           <div className={cn("shrink-0", !compact && "mt-0.5")}>{TOAST_ICON[toast.kind]}</div>
-          <p className={cn("flex-1 text-slate-200", compact ? "truncate text-[11px]" : "text-[12px] leading-relaxed")}>
+          <p
+            className={cn(
+              compact
+                ? "mini-toast-text flex-1 truncate text-[11px]"
+                : "flex-1 text-[12px] leading-relaxed text-slate-200",
+            )}
+          >
             {toast.message}
           </p>
           {!compact && (

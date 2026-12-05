@@ -64,22 +64,22 @@ export function NodeGlyph({
   return (
     <div
       className={cn(
-        "relative flex shrink-0 items-center justify-center border shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]",
+        "node-glyph relative flex shrink-0 items-center justify-center border shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]",
         SIZE_BOX[size],
         focused
-          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+          ? "node-glyph-focused border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
           : os === "mac_os"
-            ? "border-white/12 bg-white/[0.05] text-slate-200"
+            ? "node-glyph-mac border-white/12 bg-white/[0.05] text-slate-200"
             : os === "windows"
-              ? "border-blue-400/20 bg-blue-500/[0.08] text-blue-200"
-              : "border-amber-400/20 bg-amber-500/[0.08] text-amber-200",
+              ? "node-glyph-win border-blue-400/20 bg-blue-500/[0.08] text-blue-200"
+              : "node-glyph-linux border-amber-400/20 bg-amber-500/[0.08] text-amber-200",
       )}
     >
       <OsIcon os={os} size={SIZE_ICON[size]} />
       {dotColor ? (
         <span
           className={cn(
-            "absolute -bottom-0.5 -right-0.5 rounded-full border-[1.5px] border-[#13161c]",
+            "node-glyph-dot absolute -bottom-0.5 -right-0.5 rounded-full border-[1.5px] border-[#13161c]",
             size === "sm" ? "h-2 w-2" : "h-2.5 w-2.5",
             dotColor,
           )}

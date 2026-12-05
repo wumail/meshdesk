@@ -25,6 +25,8 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, Manager, Rect, RunEvent, State, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
+#[cfg(target_os = "macos")]
+use tauri::window::{Effect, EffectState, EffectsBuilder};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, info, warn};
 
@@ -755,7 +757,12 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
     }
 
     let (x, y) = compute_mini_position(app, anchor);
-    match WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("index.html?mode=mini".into()))
+    #[cfg(target_os = "macos")]
+    let mini_url = "index.html?mode=mini&vibrancy=macos";
+    #[cfg(not(target_os = "macos"))]
+    let mini_url = "index.html?mode=mini";
+
+    let mut builder = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App(mini_url.into()))
         .title("MeshDesk 轻量控制台")
         .inner_size(MINI_WIDTH, MINI_HEIGHT)
         .position(x, y)
@@ -763,9 +770,24 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
-        .visible(false)
-        .build()
+        .theme(None)
+        .shadow(true)
+        .visible(false);
+
+    #[cfg(target_os = "macos")]
     {
+        builder = builder
+            .transparent(true)
+            .effects(
+                EffectsBuilder::new()
+                    .effects([Effect::LiquidGlassRegular, Effect::Popover])
+                    .state(EffectState::Active)
+                    .radius(16.0)
+                    .build(),
+            );
+    }
+
+    match builder.build() {
         Ok(window) => {
             let _ = window.set_position(LogicalPosition::new(x, y));
             let _ = window.show();

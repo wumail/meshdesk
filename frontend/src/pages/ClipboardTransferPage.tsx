@@ -494,7 +494,7 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
             <span className="mx-1 h-4 w-px bg-white/10" />
             <input
               className="native-input h-[30px] min-w-0 flex-1 pr-3"
-              placeholder="输入文本并回车广播到全网剪贴板…"
+              placeholder="系统剪贴板已自动同步（可选：在此临时手发一条文本…）"
               value={composer}
               onChange={(event) => setComposer(event.target.value)}
               onKeyDown={(event) => {

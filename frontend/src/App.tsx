@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType } from "react";
-import { Loader2, Network, ShieldAlert } from "lucide-react";
+import { Loader2, ShieldAlert } from "lucide-react";
+import { BrandMark } from "./components/BrandMark";
 import { CommandPalette } from "./components/CommandPalette";
 import { DeviceSidebar } from "./components/DeviceSidebar";
 import { PairingModal } from "./components/PairingModal";
 import { StatusBar } from "./components/StatusBar";
 import { TopToolbar } from "./components/TopToolbar";
+import { UpdateModal } from "./components/UpdateModal";
 import { ToastStack } from "./components/ui";
-import { api } from "./lib/ipc";
+import { api, isTauri } from "./lib/ipc";
+import { useAppUpdater } from "./lib/updater";
 import { VIEWS, type DesktopPageProps, type TerminalRequest, type ViewKey } from "./lib/views";
 import { MeshProvider, useMesh } from "./store/MeshProvider";
 import { TopologyCanvasPage } from "./pages/TopologyCanvasPage";
@@ -29,9 +32,56 @@ function AppContent() {
   const [view, setView] = useState<ViewKey>("topology");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pairingOpen, setPairingOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   const [pairingPeer, setPairingPeer] = useState<DiscoveredPeer | null>(null);
   const [terminalRequest, setTerminalRequest] = useState<TerminalRequest | null>(null);
   const requestSeq = useRef(0);
+
+  const updater = useAppUpdater({
+    onAvailable: (version) => toast(`发现 MeshDesk 新版本 v${version}，点击右下角版本号即可升级`, "info"),
+    onError: (msg) => toast(`检查更新失败：${msg}`, "error"),
+  });
+
+  const openUpdates = useCallback(() => {
+    setUpdateOpen(true);
+    if (
+      updater.state.status === "idle" ||
+      updater.state.status === "up_to_date" ||
+      updater.state.status === "error"
+    ) {
+      void updater.checkForUpdate();
+    }
+  }, [updater]);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    const timer = window.setTimeout(() => {
+      void updater.checkForUpdate({ silent: true });
+    }, 5_000);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen("mesh:check-update", () => {
+          setUpdateOpen(true);
+          void updater.checkForUpdate();
+        }),
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [updater.checkForUpdate]);
 
   const goView = useCallback((next: ViewKey) => setView(next), []);
 
@@ -86,9 +136,7 @@ function AppContent() {
   if (!snapshot && loading) {
     return (
       <div className="window-shell flex h-screen w-screen flex-col items-center justify-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/12 bg-[#171b23] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
-          <Network size={22} className="text-blue-400" />
-        </div>
+        <BrandMark size={52} />
         <p className="mt-4 text-[14px] font-semibold tracking-wide text-slate-200">MeshDesk</p>
         <div className="mt-2 flex items-center gap-2 text-[#7d8696]">
           <Loader2 size={13} className="spin" />
@@ -138,7 +186,7 @@ function AppContent() {
           <Page onOpenTerminal={openTerminal} terminalRequest={terminalRequest} />
         </main>
       </div>
-      <StatusBar />
+      <StatusBar updater={updater.state} onOpenUpdates={openUpdates} />
       <ToastStack />
       <CommandPalette
         open={paletteOpen}
@@ -146,8 +194,17 @@ function AppContent() {
         onSelectView={goView}
         onOpenTerminal={openTerminal}
         onOpenPairing={() => openPairing()}
+        onOpenUpdates={openUpdates}
       />
       <PairingModal open={pairingOpen} onClose={() => setPairingOpen(false)} initialPeer={pairingPeer} />
+      <UpdateModal
+        open={updateOpen}
+        onClose={() => setUpdateOpen(false)}
+        updater={updater.state}
+        onCheck={() => void updater.checkForUpdate()}
+        onInstall={() => void updater.installUpdate()}
+        onRelaunch={() => void updater.relaunchNow()}
+      />
     </div>
   );
 }

@@ -616,6 +616,10 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                 apply_panic_release(&state);
             }
         }
+        "check-update" => {
+            show_main_window(app);
+            let _ = app.emit("mesh:check-update", ());
+        }
         "quit" => {
             if let Some(state) = app.try_state::<DesktopState>() {
                 state.runtime.shutdown();
@@ -642,8 +646,15 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
+    let check_update = MenuItem::with_id(
+        app,
+        "check-update",
+        "检查应用更新",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &toggle_kvm, &panic, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &toggle_kvm, &panic, &check_update, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("meshdesk-tray")
         .menu(&menu)
@@ -668,6 +679,8 @@ pub fn run() {
     init_tracing();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let runtime = tauri::async_runtime::block_on(MeshRuntime::start(MeshStartOptions::default()))
                 .map_err(|error| -> Box<dyn std::error::Error> {

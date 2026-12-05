@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   Activity,
   ArrowDown,
+  ArrowDownToLine,
   ArrowUp,
   Clipboard,
   CornerDownLeft,
@@ -47,12 +48,14 @@ export function CommandPalette({
   onSelectView,
   onOpenTerminal,
   onOpenPairing,
+  onOpenUpdates,
 }: {
   open: boolean;
   onClose: () => void;
   onSelectView: (view: ViewKey) => void;
   onOpenTerminal: (nodeId: string) => void;
   onOpenPairing: () => void;
+  onOpenUpdates: () => void;
 }) {
   const { snapshot, execute, setSelectedNodeId } = useMesh();
   const [query, setQuery] = useState("");
@@ -161,10 +164,19 @@ export function CommandPalette({
         icon: <Plus size={14} className="text-blue-400" />,
         run: onOpenPairing,
       },
+      {
+        id: "check-update",
+        section: "系统操作",
+        label: "检查应用更新",
+        detail: "检查 GitHub Releases 新版并原地升级",
+        keywords: "update upgrade check version release 更新 升级 版本",
+        icon: <ArrowDownToLine size={14} className="text-emerald-400" />,
+        run: onOpenUpdates,
+      },
     );
 
     return list;
-  }, [snapshot, execute, mac, onOpenPairing, onOpenTerminal, onSelectView, setSelectedNodeId]);
+  }, [snapshot, execute, mac, onOpenPairing, onOpenTerminal, onOpenUpdates, onSelectView, setSelectedNodeId]);
 
   const needle = query.trim().toLowerCase();
   const filtered = useMemo(

@@ -1221,7 +1221,7 @@ export function TopologyCanvasPage({ onOpenTerminal }: DesktopPageProps) {
                       value={gpu?.util_pct ?? 0}
                       text={
                         gpu
-                          ? `${gpu.util_pct.toFixed(0)}% · ${formatMb(gpu.mem_used_mb)}${gpu.temp_c != null ? ` · ${gpu.temp_c}°C` : ""}`
+                          ? `${gpu.util_pct.toFixed(0)}% · ${formatMb(gpu.mem_used_mb)}${gpu.temp_c != null ? ` · ${gpu.temp_c.toFixed(0)}°C` : ""}`
                           : "无 GPU"
                       }
                       tone={gpu && gpu.util_pct > 85 ? "rose" : "sky"}

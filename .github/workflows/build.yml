@@ -48,7 +48,17 @@ jobs:
 
       - name: Build Tauri Windows bundle
         shell: bash
-        run: tauri build --bundles msi,nsis
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "Building signed Windows updater artifacts"
+            tauri build --bundles msi,nsis --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY secret not set; skipping updater signatures."
+            tauri build --bundles msi,nsis
+          fi
 
       - name: Build headless agent
         run: cargo build --release -p meshdesk-agent
@@ -71,7 +81,9 @@ jobs:
           if-no-files-found: error
           path: |
             target/release/bundle/msi/*.msi
+            target/release/bundle/msi/*.msi.sig
             target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/nsis/*-setup.exe.sig
             target/release/MeshDesk.exe
             target/release/meshdesk-agent-windows.exe
 
@@ -112,7 +124,17 @@ jobs:
         run: npm install --global @tauri-apps/cli@^2
 
       - name: Build Tauri macOS bundle
-        run: tauri build --bundles app,dmg
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "Building signed macOS updater artifacts"
+            tauri build --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY secret not set; skipping updater signatures."
+            tauri build --bundles app,dmg
+          fi
 
       - name: Build headless agent
         run: cargo build --release -p meshdesk-agent
@@ -123,6 +145,12 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent \
             target/release/bundle/macos/MeshDesk.app \
             target/release/bundle/dmg/MeshDesk-macos.zip
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then ARCH="aarch64"; fi
+          if [ -f target/release/bundle/macos/MeshDesk.app.tar.gz ] && [ -f target/release/bundle/macos/MeshDesk.app.tar.gz.sig ]; then
+            cp target/release/bundle/macos/MeshDesk.app.tar.gz "target/release/bundle/dmg/MeshDesk-darwin-${ARCH}.app.tar.gz"
+            cp target/release/bundle/macos/MeshDesk.app.tar.gz.sig "target/release/bundle/dmg/MeshDesk-darwin-${ARCH}.app.tar.gz.sig"
+          fi
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -132,6 +160,8 @@ jobs:
           path: |
             target/release/bundle/dmg/*.dmg
             target/release/bundle/dmg/MeshDesk-macos.zip
+            target/release/bundle/dmg/*.app.tar.gz
+            target/release/bundle/dmg/*.app.tar.gz.sig
             target/release/bundle/macos/MeshDesk.app
             target/release/meshdesk-agent-macos
 
@@ -181,9 +211,74 @@ jobs:
           mkdir -p dist
           find release-assets -type f \
             \( -name '*.msi' -o -name '*-setup.exe' -o -name 'MeshDesk.exe' \
-            -o -name '*.dmg' -o -name '*.zip' -o -name 'meshdesk-agent-*' \) \
+            -o -name '*.dmg' -o -name '*.zip' -o -name '*.app.tar.gz' -o -name '*.sig' \
+            -o -name 'meshdesk-agent-*' \) \
             -exec cp {} dist/ \;
           ls -lh dist
+
+      - name: Generate Tauri updater latest.json
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime, glob, json, os, urllib.parse
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.lstrip("v")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          platforms = {}
+
+          for arch in ("aarch64", "x86_64"):
+              tar_path = f"dist/MeshDesk-darwin-{arch}.app.tar.gz"
+              sig_path = f"{tar_path}.sig"
+              if os.path.isfile(tar_path) and os.path.isfile(sig_path):
+                  name = os.path.basename(tar_path)
+                  platforms[f"darwin-{arch}"] = {
+                      "signature": open(sig_path, "r", encoding="utf-8").read().strip(),
+                      "url": f"{base_url}/{urllib.parse.quote(name)}",
+                  }
+
+          nsis_files = sorted(glob.glob("dist/*-setup.exe"))
+          for exe in nsis_files:
+              sig_path = f"{exe}.sig"
+              if os.path.isfile(sig_path):
+                  name = os.path.basename(exe)
+                  entry = {
+                      "signature": open(sig_path, "r", encoding="utf-8").read().strip(),
+                      "url": f"{base_url}/{urllib.parse.quote(name)}",
+                  }
+                  platforms["windows-x86_64"] = entry
+                  platforms["windows-x86_64-nsis"] = entry
+                  break
+
+          msi_files = sorted(glob.glob("dist/*.msi"))
+          for msi in msi_files:
+              sig_path = f"{msi}.sig"
+              if os.path.isfile(sig_path):
+                  name = os.path.basename(msi)
+                  entry = {
+                      "signature": open(sig_path, "r", encoding="utf-8").read().strip(),
+                      "url": f"{base_url}/{urllib.parse.quote(name)}",
+                  }
+                  platforms["windows-x86_64-msi"] = entry
+                  if "windows-x86_64" not in platforms:
+                      platforms["windows-x86_64"] = entry
+                  break
+
+          if platforms:
+              manifest = {
+                  "version": version,
+                  "notes": f"MeshDesk v{version} (verified Minisign release)",
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              with open("dist/latest.json", "w", encoding="utf-8") as fh:
+                  json.dump(manifest, fh, indent=2)
+              print("Generated dist/latest.json with platforms:", list(platforms.keys()))
+          else:
+              print("No .sig updater artifacts present; skipping latest.json generation.")
+          PY
 
       - uses: softprops/action-gh-release@v2
         with:

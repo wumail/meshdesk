@@ -14,6 +14,7 @@ import { VIEWS, isMacPlatform } from "../lib/views";
 import { api } from "../lib/ipc";
 import { cn } from "../lib/utils";
 import { useMesh } from "../store/MeshProvider";
+import { BrandMark } from "./BrandMark";
 import { Switch } from "./ui";
 
 const VIEW_ICONS: Record<ViewKey, typeof Network> = {
@@ -51,10 +52,8 @@ export function TopToolbar({
 
       <div className={cn("flex h-full shrink-0 items-center gap-2.5", mac ? "pl-[80px]" : "pl-3")}>
         {!mac ? (
-          <div className="flex items-center gap-1.5 pr-1" data-tauri-drag-region>
-            <span className="flex h-6 w-6 items-center justify-center rounded-md border border-white/12 bg-white/[0.06] text-blue-400">
-              <Network size={13} />
-            </span>
+          <div className="flex items-center gap-2 pr-1" data-tauri-drag-region>
+            <BrandMark size={24} />
             <span className="text-[12.5px] font-semibold tracking-tight text-slate-200">MeshDesk</span>
           </div>
         ) : null}

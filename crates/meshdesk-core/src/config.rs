@@ -40,6 +40,27 @@ pub struct TrustedPeer {
     pub cert_fingerprint: String,
 }
 
+/// Persistent desktop shell & ergonomics preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopPreferences {
+    pub close_to_lightweight: bool,
+    pub mini_pinned: bool,
+    pub edge_corner_deadzone_px: i32,
+    pub show_switch_hud: bool,
+}
+
+impl Default for DesktopPreferences {
+    fn default() -> Self {
+        Self {
+            close_to_lightweight: true,
+            mini_pinned: false,
+            edge_corner_deadzone_px: 48,
+            show_switch_hud: true,
+        }
+    }
+}
+
 /// Everything persisted to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,6 +73,7 @@ pub struct PersistedConfig {
     pub custom_tasks: Vec<CustomTaskSpec>,
     pub clipboard_modes: BTreeMap<NodeId, ClipboardSyncMode>,
     pub scroll_inverts: BTreeMap<NodeId, bool>,
+    pub desktop: DesktopPreferences,
 }
 
 impl Default for PersistedConfig {
@@ -65,6 +87,7 @@ impl Default for PersistedConfig {
             custom_tasks: Vec::new(),
             clipboard_modes: BTreeMap::new(),
             scroll_inverts: BTreeMap::new(),
+            desktop: DesktopPreferences::default(),
         }
     }
 }
@@ -288,6 +311,17 @@ impl ConfigStore {
         self.persist()
     }
 
+    pub fn desktop_preferences(&self) -> DesktopPreferences {
+        self.lock().desktop.clone()
+    }
+
+    pub fn set_desktop_preferences(&self, mut prefs: DesktopPreferences) -> Result<DesktopPreferences> {
+        prefs.edge_corner_deadzone_px = prefs.edge_corner_deadzone_px.clamp(0, 240);
+        self.lock().desktop = prefs.clone();
+        self.persist()?;
+        Ok(prefs)
+    }
+
     fn persist(&self) -> Result<()> {
         let bytes =
             serde_json::to_vec_pretty(&*self.lock()).context("serialize MeshDesk configuration")?;
@@ -367,6 +401,41 @@ mod tests {
         assert_eq!(reloaded.node_name(), "alpha");
         assert_eq!(reloaded.trusted_peers().len(), 1);
         assert_eq!(reloaded.clipboard_mode("peer-1"), ClipboardSyncMode::Paused);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn persists_desktop_preferences() {
+        let dir = temp_dir("desktop-prefs");
+        let store = ConfigStore::load(&MeshConfigOptions {
+            data_dir: Some(dir.clone()),
+            node_name: None,
+        })
+        .expect("load");
+        assert!(store.desktop_preferences().close_to_lightweight);
+        assert!(store.desktop_preferences().show_switch_hud);
+        assert_eq!(store.desktop_preferences().edge_corner_deadzone_px, 48);
+
+        store
+            .set_desktop_preferences(DesktopPreferences {
+                close_to_lightweight: false,
+                mini_pinned: true,
+                edge_corner_deadzone_px: 96,
+                show_switch_hud: false,
+            })
+            .expect("save prefs");
+        drop(store);
+
+        let reloaded = ConfigStore::load(&MeshConfigOptions {
+            data_dir: Some(dir.clone()),
+            node_name: None,
+        })
+        .expect("reload");
+        let prefs = reloaded.desktop_preferences();
+        assert!(!prefs.close_to_lightweight);
+        assert!(prefs.mini_pinned);
+        assert_eq!(prefs.edge_corner_deadzone_px, 96);
+        assert!(!prefs.show_switch_hud);
         let _ = fs::remove_dir_all(dir);
     }
 }

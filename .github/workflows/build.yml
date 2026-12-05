@@ -127,6 +127,12 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             echo "Building signed macOS updater artifacts"
@@ -285,3 +291,11 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
           generate_release_notes: true
+          body: |
+            ### 首次安装放行提示 / First-Launch Notes
+            - **macOS (Apple Silicon / Gatekeeper)**：由于未绑定付费 Apple Developer ID 公证，首次从浏览器下载 `.dmg` / `.zip` 拖入 `/Applications` 后，若系统提示「文件已损坏」，请在终端执行一次即可：
+              ```bash
+              xattr -cr /Applications/MeshDesk.app && codesign --force --deep --sign - /Applications/MeshDesk.app
+              ```
+              首次放行后，后续通过应用右下角自动更新升级新版本不再触发拦截。
+            - **Windows**：如弹出 SmartScreen，请点「更多信息 → 仍要运行」；首次防火墙提示请勾选「专用网络 → 允许访问」（`TCP 29710` / `UDP 29711` / `UDP 5353`）。

@@ -3,6 +3,7 @@ import {
   Crosshair,
   Feather,
   Loader2,
+  Rocket,
   Server,
   Sparkles,
   Wifi,
@@ -18,11 +19,13 @@ export function StatusBar({
   runtimeStats,
   onOpenUpdates,
   onToggleCloseToLightweight,
+  onToggleAutostart,
 }: {
   updater: UpdaterSnapshot;
   runtimeStats: RuntimeStats | null;
   onOpenUpdates: () => void;
   onToggleCloseToLightweight: () => void;
+  onToggleAutostart: () => void;
 }) {
   const { snapshot } = useMesh();
   if (!snapshot) return null;
@@ -34,6 +37,7 @@ export function StatusBar({
   const hasUpdate = updater.status === "available" && Boolean(updater.latestVersion);
   const checking = updater.status === "checking";
   const closeToLight = runtimeStats?.closeToLightweight ?? true;
+  const autostartEnabled = runtimeStats?.autostartEnabled ?? false;
 
   return (
     <footer className="statusbar flex h-[26px] w-full shrink-0 items-center justify-between gap-3 px-3">
@@ -81,10 +85,28 @@ export function StatusBar({
             <span className="hidden h-3 w-px bg-white/10 xl:block" />
             <span
               className="mono hidden text-[11px] text-[#8f97a6] sm:inline"
-              title="Rust 核心进程常驻内存 (RSS)"
+              title="MeshDesk 进程物理内存占用"
             >
               内存 {Math.round(runtimeStats.processRssMb)} MB
             </span>
+            <button
+              type="button"
+              onClick={onToggleAutostart}
+              title={
+                autostartEnabled
+                  ? "已开启开机静默自启（后台轻量），点击关闭"
+                  : "点击开启开机静默自启（以低内存后台模式启动，不弹出窗口）"
+              }
+              className={cn(
+                "mono hidden h-[19px] items-center gap-1 rounded px-1.5 text-[10.5px] transition lg:flex",
+                autostartEnabled
+                  ? "text-blue-300 hover:bg-blue-500/12"
+                  : "text-[#7d8696] hover:bg-white/[0.06] hover:text-slate-200",
+              )}
+            >
+              <Rocket size={10} />
+              <span>{autostartEnabled ? "开机自启" : "手动启动"}</span>
+            </button>
             <button
               type="button"
               onClick={onToggleCloseToLightweight}

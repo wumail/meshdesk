@@ -5,12 +5,13 @@
 //! `IPC_CONTRACT.md`. Command argument names are explicitly camel-cased so the
 //! Rust and `frontend/src/lib/ipc.ts` surfaces cannot drift.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use meshdesk_core::telemetry::current_process_rss_mb;
-use meshdesk_core::{MeshRuntime, MeshRuntimeEvent, MeshStartOptions};
+use meshdesk_core::telemetry::{current_process_rss_mb, release_process_memory};
+use meshdesk_core::{DesktopPreferences, MeshRuntime, MeshRuntimeEvent, MeshStartOptions};
 use meshdesk_input::{platform, KvmController, RemapEngine};
 use meshdesk_proto::{
     AuditEvent, AuditSource, ClipboardItem, ClipboardSyncMode, CustomTaskSpec, CustomTaskStatus,
@@ -20,18 +21,25 @@ use meshdesk_proto::{
 };
 use serde::Serialize;
 use tauri::{
-    menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    image::Image,
+    menu::{CheckMenuItem, IconMenuItem, IsMenuItem, Menu, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, LogicalPosition, Manager, Rect, RunEvent, State, WebviewUrl,
+    AppHandle, Emitter, LogicalPosition, Manager, Rect, RunEvent, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 #[cfg(target_os = "macos")]
-use tauri::window::{Effect, EffectState, EffectsBuilder};
+use tauri::{
+    window::{Color, Effect, EffectState, EffectsBuilder},
+    TitleBarStyle,
+};
+use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, info, warn};
 
 const MINI_WIDTH: f64 = 356.0;
 const MINI_HEIGHT: f64 = 520.0;
+const HUD_WIDTH: f64 = 264.0;
+const HUD_HEIGHT: f64 = 48.0;
 
 /// Shared application state managed by Tauri.
 pub struct DesktopState {
@@ -40,6 +48,11 @@ pub struct DesktopState {
     quitting: AtomicBool,
     close_to_lightweight: AtomicBool,
     mini_pinned: AtomicBool,
+    edge_corner_deadzone_px: AtomicI32,
+    show_switch_hud: AtomicBool,
+    hud_seq: AtomicU64,
+    last_tray_active: AtomicBool,
+    last_hud_state: Mutex<Option<(String, bool)>>,
     mini_opened_at: Mutex<Option<Instant>>,
     mini_closed_at: Mutex<Option<Instant>>,
 }
@@ -51,6 +64,10 @@ struct RuntimeStats {
     lightweight_mode: bool,
     close_to_lightweight: bool,
     mini_pinned: bool,
+    autostart_enabled: bool,
+    edge_corner_deadzone_px: i32,
+    show_switch_hud: bool,
+    receive_dir: String,
     connected_peers: usize,
 }
 
@@ -62,6 +79,17 @@ struct NavigatePayload {
     action: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HudPayload {
+    node_id: String,
+    name: String,
+    os: OsKind,
+    slot: Option<u8>,
+    is_local: bool,
+    kvm_enabled: bool,
+}
+
 impl DesktopState {
     fn controller<T>(&self, f: impl FnOnce(&mut KvmController) -> T) -> Result<T, String> {
         let mut guard = self
@@ -71,6 +99,15 @@ impl DesktopState {
         match guard.as_mut() {
             Some(controller) => Ok(f(controller)),
             None => Err("KVM controller unavailable on this host".to_string()),
+        }
+    }
+
+    fn current_prefs(&self) -> DesktopPreferences {
+        DesktopPreferences {
+            close_to_lightweight: self.close_to_lightweight.load(Ordering::Relaxed),
+            mini_pinned: self.mini_pinned.load(Ordering::Relaxed),
+            edge_corner_deadzone_px: self.edge_corner_deadzone_px.load(Ordering::Relaxed),
+            show_switch_hud: self.show_switch_hud.load(Ordering::Relaxed),
         }
     }
 }
@@ -391,6 +428,7 @@ fn dismiss_mini_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command(rename_all = "camelCase")]
 fn set_mini_pinned(state: State<'_, DesktopState>, pinned: bool) -> Result<bool, String> {
     state.mini_pinned.store(pinned, Ordering::Relaxed);
+    let _ = state.runtime.set_desktop_preferences(state.current_prefs());
     Ok(pinned)
 }
 
@@ -404,32 +442,175 @@ fn quit_app(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command(rename_all = "camelCase")]
-fn get_runtime_stats(state: State<'_, DesktopState>) -> Result<RuntimeStats, String> {
+fn is_autostart_enabled(app: &AppHandle) -> bool {
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+fn build_runtime_stats(app: &AppHandle, state: &DesktopState) -> RuntimeStats {
     let snapshot = state.runtime.state_snapshot();
     let connected_peers = snapshot
         .nodes
         .iter()
         .filter(|node| !node.is_local && node.status == PeerStatus::Online)
         .count();
-    Ok(RuntimeStats {
+    RuntimeStats {
         process_rss_mb: current_process_rss_mb(),
         lightweight_mode: state.runtime.is_lightweight_mode(),
         close_to_lightweight: state.close_to_lightweight.load(Ordering::Relaxed),
         mini_pinned: state.mini_pinned.load(Ordering::Relaxed),
+        autostart_enabled: is_autostart_enabled(app),
+        edge_corner_deadzone_px: state.edge_corner_deadzone_px.load(Ordering::Relaxed),
+        show_switch_hud: state.show_switch_hud.load(Ordering::Relaxed),
+        receive_dir: state.runtime.receive_dir().to_string_lossy().to_string(),
         connected_peers,
-    })
+    }
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn get_runtime_stats(app: AppHandle, state: State<'_, DesktopState>) -> Result<RuntimeStats, String> {
+    Ok(build_runtime_stats(&app, &state))
 }
 
 #[tauri::command(rename_all = "camelCase")]
 fn set_close_to_lightweight(
+    app: AppHandle,
     state: State<'_, DesktopState>,
     enabled: bool,
 ) -> Result<bool, String> {
     state
         .close_to_lightweight
         .store(enabled, Ordering::Relaxed);
+    let _ = state.runtime.set_desktop_preferences(state.current_prefs());
+    refresh_tray_menu(&app);
     Ok(enabled)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let mgr = app.autolaunch();
+    if enabled {
+        mgr.enable().map_err(err)?;
+    } else {
+        mgr.disable().map_err(err)?;
+    }
+    let actual = mgr.is_enabled().unwrap_or(enabled);
+    refresh_tray_menu(&app);
+    Ok(actual)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn set_desktop_preferences(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    close_to_lightweight: Option<bool>,
+    mini_pinned: Option<bool>,
+    edge_corner_deadzone_px: Option<i32>,
+    show_switch_hud: Option<bool>,
+) -> Result<RuntimeStats, String> {
+    let mut prefs = state.current_prefs();
+    if let Some(v) = close_to_lightweight {
+        prefs.close_to_lightweight = v;
+    }
+    if let Some(v) = mini_pinned {
+        prefs.mini_pinned = v;
+    }
+    if let Some(v) = edge_corner_deadzone_px {
+        prefs.edge_corner_deadzone_px = v.clamp(0, 240);
+    }
+    if let Some(v) = show_switch_hud {
+        prefs.show_switch_hud = v;
+    }
+    let saved = state.runtime.set_desktop_preferences(prefs).map_err(err)?;
+    state
+        .close_to_lightweight
+        .store(saved.close_to_lightweight, Ordering::Relaxed);
+    state.mini_pinned.store(saved.mini_pinned, Ordering::Relaxed);
+    state
+        .edge_corner_deadzone_px
+        .store(saved.edge_corner_deadzone_px, Ordering::Relaxed);
+    state
+        .show_switch_hud
+        .store(saved.show_switch_hud, Ordering::Relaxed);
+    let _ = state.controller(|c| c.set_corner_deadzone_px(saved.edge_corner_deadzone_px));
+    refresh_tray_menu(&app);
+    Ok(build_runtime_stats(&app, &state))
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn open_accessibility_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn()
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
+fn reveal_path_on_host(target: PathBuf) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if target.is_file() {
+            std::process::Command::new("open")
+                .args(["-R", &target.to_string_lossy()])
+                .spawn()
+                .map_err(err)?;
+        } else {
+            let dir = if target.exists() {
+                target
+            } else {
+                target
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            };
+            std::process::Command::new("open")
+                .arg(dir)
+                .spawn()
+                .map_err(err)?;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if target.is_file() {
+            std::process::Command::new("explorer")
+                .arg(format!("/select,{}", target.display()))
+                .spawn()
+                .map_err(err)?;
+        } else {
+            std::process::Command::new("explorer")
+                .arg(&target)
+                .spawn()
+                .map_err(err)?;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let dir = if target.is_file() {
+            target
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            target
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn reveal_path(state: State<'_, DesktopState>, path: Option<String>) -> Result<(), String> {
+    let target = path
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.runtime.receive_dir());
+    let _ = std::fs::create_dir_all(state.runtime.receive_dir());
+    reveal_path_on_host(target)
 }
 
 // ---------------------------------------------------------------------------
@@ -570,15 +751,32 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
             focused_node_id,
             kvm_enabled,
         } => {
+            let should_hud = if let Some(state) = app.try_state::<DesktopState>() {
+                let mut prev = state
+                    .last_hud_state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let changed = prev
+                    .as_ref()
+                    .map(|(id, enabled)| id != &focused_node_id || *enabled != kvm_enabled)
+                    .unwrap_or(false);
+                *prev = Some((focused_node_id.clone(), kvm_enabled));
+                changed
+            } else {
+                false
+            };
             emit_or_warn(
                 app,
                 "mesh:focus",
                 FocusEvent {
-                    focused_node_id,
+                    focused_node_id: focused_node_id.clone(),
                     kvm_enabled,
                 },
             );
             refresh_tray_menu(app);
+            if should_hud {
+                trigger_focus_hud(app, &focused_node_id, kvm_enabled);
+            }
         }
         MeshRuntimeEvent::RemoteInput(datagram) => {
             if let Some(state) = app.try_state::<DesktopState>() {
@@ -699,9 +897,263 @@ fn spawn_kvm_loop(app: AppHandle) {
     });
 }
 
+fn spawn_env_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_displays = platform::detect_displays();
+        let mut last_accessibility = platform::has_accessibility_permission();
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let Some(state) = app.try_state::<DesktopState>() else {
+                continue;
+            };
+            if state.quitting.load(Ordering::Relaxed) {
+                break;
+            }
+            let displays = platform::detect_displays();
+            let accessibility = platform::has_accessibility_permission();
+            let displays_changed = displays != last_displays;
+            let access_changed = accessibility != last_accessibility;
+
+            if displays_changed || access_changed {
+                last_displays = displays.clone();
+                last_accessibility = accessibility;
+                state.runtime.update_local_displays(
+                    displays,
+                    is_process_elevated(),
+                    accessibility,
+                );
+                sync_controller_config(&state);
+            }
+
+            if accessibility {
+                let needs_start = {
+                    let guard = state
+                        .controller
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    guard.as_ref().map(|c| !c.is_started()).unwrap_or(true)
+                };
+                if needs_start {
+                    let snapshot = state.runtime.state_snapshot();
+                    let deadzone = state.edge_corner_deadzone_px.load(Ordering::Relaxed);
+                    let mut guard = state
+                        .controller
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if guard.is_none() {
+                        if let Ok(mut c) = KvmController::new(
+                            snapshot.local_node_id,
+                            snapshot.nodes,
+                            snapshot.topology,
+                        ) {
+                            c.set_corner_deadzone_px(deadzone);
+                            *guard = Some(c);
+                        }
+                    }
+                    if let Some(controller) = guard.as_mut() {
+                        if !controller.is_started() && controller.start().is_ok() {
+                            info!("KVM controller auto-started after Accessibility permission grant");
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // System tray, Mini Control Center & lightweight background mode
 // ---------------------------------------------------------------------------
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn os_kind_str(os: OsKind) -> &'static str {
+    match os {
+        OsKind::MacOs => "mac_os",
+        OsKind::Windows => "windows",
+        OsKind::Linux => "linux",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn round_ns_view_layers(view: &objc2_app_kit::NSView, radius: f64) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setOpaque(false);
+        layer.setCornerRadius(radius);
+        layer.setMasksToBounds(true);
+        unsafe {
+            layer.setCornerCurve(objc2_quartz_core::kCACornerCurveContinuous);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_rounded_corners(window: &WebviewWindow, radius: f64) {
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let Ok(ns_win_ptr) = win.ns_window() else {
+            return;
+        };
+        let ns_window = unsafe { &*(ns_win_ptr as *const objc2_app_kit::NSWindow) };
+        ns_window.setOpaque(false);
+        ns_window.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
+        if let Some(content_view) = ns_window.contentView() {
+            round_ns_view_layers(&content_view, radius);
+            let subviews = content_view.subviews();
+            for idx in 0..subviews.count() {
+                let sub = subviews.objectAtIndex(idx);
+                round_ns_view_layers(&sub, radius);
+            }
+        }
+        ns_window.invalidateShadow();
+    });
+}
+
+fn schedule_memory_reclaim_and_tray_refresh(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        release_process_memory();
+        refresh_tray_menu(&app);
+    });
+}
+
+fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) {
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return;
+    };
+    if !state.show_switch_hud.load(Ordering::Relaxed) {
+        return;
+    }
+    let snapshot = state.runtime.state_snapshot();
+    let Some(node) = snapshot
+        .nodes
+        .iter()
+        .find(|n| n.node_id == focused_node_id)
+    else {
+        return;
+    };
+    let slot = snapshot
+        .topology
+        .hotkey_slots
+        .iter()
+        .find(|(_, id)| id.as_str() == node.node_id)
+        .map(|(s, _)| *s)
+        .or_else(|| {
+            snapshot
+                .nodes
+                .iter()
+                .position(|n| n.node_id == node.node_id)
+                .and_then(|idx| u8::try_from(idx + 1).ok())
+                .filter(|s| *s <= 9)
+        });
+
+    let seq = state.hud_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let payload = HudPayload {
+        node_id: node.node_id.clone(),
+        name: node.name.clone(),
+        os: node.os,
+        slot,
+        is_local: node.is_local,
+        kvm_enabled,
+    };
+
+    let monitor = app.primary_monitor().ok().flatten();
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let (screen_x, screen_y, screen_w, screen_h) = if let Some(ref mon) = monitor {
+        let pos = mon.position().to_logical::<f64>(scale);
+        let size = mon.size().to_logical::<f64>(scale);
+        (pos.x, pos.y, size.width, size.height)
+    } else {
+        (0.0, 0.0, 1440.0, 900.0)
+    };
+    let x = screen_x + (screen_w - HUD_WIDTH) / 2.0;
+    let y = (screen_y + screen_h - HUD_HEIGHT - 72.0).max(screen_y + 32.0);
+
+    if let Some(window) = app.get_webview_window("hud") {
+        let _ = window.set_position(LogicalPosition::new(x, y));
+        let _ = window.set_ignore_cursor_events(true);
+        let _ = window.show();
+        let _ = app.emit_to("hud", "mesh:hud", payload);
+    } else {
+        let mut url = format!(
+            "index.html?mode=hud&name={}&os={}&local={}&kvm={}",
+            encode_query_component(&payload.name),
+            os_kind_str(payload.os),
+            if payload.is_local { "1" } else { "0" },
+            if payload.kvm_enabled { "1" } else { "0" },
+        );
+        if let Some(s) = payload.slot {
+            url.push_str(&format!("&slot={s}"));
+        }
+        #[cfg(target_os = "macos")]
+        url.push_str("&vibrancy=macos");
+
+        let builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App(url.into()))
+            .title("MeshDesk HUD")
+            .inner_size(HUD_WIDTH, HUD_HEIGHT)
+            .position(x, y)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .focusable(false)
+            .skip_taskbar(true)
+            .transparent(true)
+            .shadow(false)
+            .theme(None)
+            .visible(false);
+
+        #[cfg(target_os = "macos")]
+        let builder = builder
+            .background_color(Color(0, 0, 0, 0))
+            .effects(
+                EffectsBuilder::new()
+                    .effects([Effect::LiquidGlassRegular, Effect::Popover])
+                    .state(EffectState::Active)
+                    .radius(24.0)
+                    .build(),
+            );
+
+        match builder.build() {
+            Ok(window) => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+                    apply_macos_rounded_corners(&window, 24.0);
+                }
+                let _ = window.set_position(LogicalPosition::new(x, y));
+                let _ = window.set_ignore_cursor_events(true);
+                let _ = window.show();
+            }
+            Err(error) => debug!(%error, "create HUD overlay window failed"),
+        }
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1550)).await;
+        let should_destroy = app_handle
+            .try_state::<DesktopState>()
+            .map(|st| st.hud_seq.load(Ordering::Relaxed) == seq)
+            .unwrap_or(false);
+        if should_destroy {
+            if let Some(w) = app_handle.get_webview_window("hud") {
+                let _ = w.destroy();
+            }
+        }
+    });
+}
 
 fn compute_mini_position(app: &AppHandle, anchor: Option<Rect>) -> (f64, f64) {
     let monitor = app.primary_monitor().ok().flatten();
@@ -762,6 +1214,7 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
     #[cfg(not(target_os = "macos"))]
     let mini_url = "index.html?mode=mini";
 
+    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App(mini_url.into()))
         .title("MeshDesk 轻量控制台")
         .inner_size(MINI_WIDTH, MINI_HEIGHT)
@@ -778,6 +1231,7 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
     {
         builder = builder
             .transparent(true)
+            .background_color(Color(0, 0, 0, 0))
             .effects(
                 EffectsBuilder::new()
                     .effects([Effect::LiquidGlassRegular, Effect::Popover])
@@ -789,6 +1243,11 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
 
     match builder.build() {
         Ok(window) => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+                apply_macos_rounded_corners(&window, 16.0);
+            }
             let _ = window.set_position(LogicalPosition::new(x, y));
             let _ = window.show();
             let _ = window.set_focus();
@@ -805,8 +1264,28 @@ fn close_mini_window(app: &AppHandle) {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
     }
     if let Some(window) = app.get_webview_window("mini") {
+        let _ = window.clear_all_browsing_data();
         let _ = window.destroy();
+        schedule_memory_reclaim_and_tray_refresh(app.clone());
     }
+}
+
+fn create_main_window(app: &AppHandle, url: String) -> tauri::Result<WebviewWindow> {
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(url.into()))
+        .title("MeshDesk")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(960.0, 620.0)
+        .resizable(true)
+        .center()
+        .visible(false);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    builder.build()
 }
 
 fn enter_lightweight_mode_internal(app: &AppHandle, show_mini: bool) {
@@ -814,6 +1293,7 @@ fn enter_lightweight_mode_internal(app: &AppHandle, show_mini: bool) {
         state.runtime.set_lightweight_mode(true);
     }
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.clear_all_browsing_data();
         let _ = window.destroy();
     }
     #[cfg(target_os = "macos")]
@@ -826,6 +1306,7 @@ fn enter_lightweight_mode_internal(app: &AppHandle, show_mini: bool) {
     if show_mini {
         open_mini_window(app, None);
     }
+    schedule_memory_reclaim_and_tray_refresh(app.clone());
     info!(show_mini, "entered lightweight background mode (main WebView released)");
 }
 
@@ -887,16 +1368,12 @@ fn show_main_window_with_target(
         return;
     }
 
-    if let Some(win_cfg) = app.config().app.windows.first() {
-        let mut cfg = win_cfg.clone();
-        cfg.url = WebviewUrl::App(build_target_url(&view, &node_id, &action).into());
-        match WebviewWindowBuilder::from_config(app, &cfg).and_then(|builder| builder.build()) {
-            Ok(window) => {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            Err(error) => warn!(%error, "recreate main webview failed"),
+    match create_main_window(app, build_target_url(&view, &node_id, &action)) {
+        Ok(window) => {
+            let _ = window.show();
+            let _ = window.set_focus();
         }
+        Err(error) => warn!(%error, "recreate main webview failed"),
     }
 }
 
@@ -904,10 +1381,49 @@ fn show_main_window(app: &AppHandle) {
     show_main_window_with_target(app, None, None, None);
 }
 
+fn make_icon_item(
+    app: &AppHandle,
+    id: &str,
+    text: impl AsRef<str>,
+    enabled: bool,
+    icon: Image<'_>,
+    accelerator: Option<&str>,
+) -> tauri::Result<IconMenuItem<tauri::Wry>> {
+    let item = IconMenuItem::with_id(app, id, text, enabled, None, accelerator)?;
+    item.set_icon_templated(Some(icon))?;
+    Ok(item)
+}
+
+fn make_icon_submenu(
+    app: &AppHandle,
+    id: &str,
+    text: impl AsRef<str>,
+    items: &[&dyn IsMenuItem<tauri::Wry>],
+    icon: Image<'_>,
+) -> tauri::Result<Submenu<tauri::Wry>> {
+    let submenu = Submenu::with_id_and_items(app, id, text, true, items)?;
+    submenu.set_icon_templated(Some(icon))?;
+    Ok(submenu)
+}
+
 fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let Some(state) = app.try_state::<DesktopState>() else {
-        let show = MenuItem::with_id(app, "show", "打开完整主界面", true, None::<&str>)?;
-        let quit = MenuItem::with_id(app, "quit", "彻底退出 MeshDesk", true, None::<&str>)?;
+        let show = make_icon_item(
+            app,
+            "show",
+            "完整控制面板",
+            true,
+            tauri::include_image!("icons/menu-window.png"),
+            Some("CmdOrCtrl+Comma"),
+        )?;
+        let quit = make_icon_item(
+            app,
+            "quit",
+            "退出 MeshDesk",
+            true,
+            tauri::include_image!("icons/menu-quit.png"),
+            Some("CmdOrCtrl+Q"),
+        )?;
         return Menu::with_items(app, &[&show, &quit]);
     };
 
@@ -923,24 +1439,31 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .find(|node| node.node_id == snapshot.focused_node_id)
         .map(|node| node.name.as_str())
         .unwrap_or("未聚焦");
-    let rss = current_process_rss_mb().round() as u64;
+    let mem = current_process_rss_mb().round() as u64;
     let status_text = if snapshot.kvm_enabled {
         format!(
-            "● 在线 {}/{} · 焦点: {} · {} MB",
+            "在线 {}/{} · {} · {} MB",
             online,
             snapshot.nodes.len(),
             focused_name,
-            rss
+            mem
         )
     } else {
         format!(
-            "○ KVM 已暂停 · 在线 {}/{} · {} MB",
+            "KVM 已暂停 · {}/{} · {} MB",
             online,
             snapshot.nodes.len(),
-            rss
+            mem
         )
     };
-    let header = MenuItem::with_id(app, "status-info", status_text, false, None::<&str>)?;
+    let header = make_icon_item(
+        app,
+        "status-info",
+        status_text,
+        false,
+        tauri::include_image!("icons/menu-status.png"),
+        None,
+    )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
 
     let mut node_items: Vec<CheckMenuItem<tauri::Wry>> = Vec::with_capacity(snapshot.nodes.len());
@@ -950,7 +1473,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             .hotkey_slots
             .iter()
             .find(|(_, id)| *id == &node.node_id)
-            .map(|(slot, _)| format!("  [⌥{slot}]"))
+            .map(|(slot, _)| format!("  ⌥{slot}"))
             .unwrap_or_default();
         let meta = if node.is_local {
             "本机".to_string()
@@ -959,7 +1482,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         } else {
             "离线".to_string()
         };
-        let label = format!("{} ({}){}", node.name, meta, slot);
+        let label = format!("{} · {}{}", node.name, meta, slot);
         let checked = node.node_id == snapshot.focused_node_id;
         let enabled = node.status == PeerStatus::Online;
         node_items.push(CheckMenuItem::with_id(
@@ -971,15 +1494,30 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             None::<&str>,
         )?);
     }
+    let node_refs: Vec<&dyn IsMenuItem<tauri::Wry>> = node_items
+        .iter()
+        .map(|item| item as &dyn IsMenuItem<tauri::Wry>)
+        .collect();
+    let devices_menu = make_icon_submenu(
+        app,
+        "submenu-devices",
+        format!("切换设备 ({}/{})", online, snapshot.nodes.len()),
+        &node_refs,
+        tauri::include_image!("icons/menu-devices.png"),
+    )?;
 
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let toggle_kvm = CheckMenuItem::with_id(
+    let kvm_label = if snapshot.kvm_enabled {
+        "暂停键鼠跨屏"
+    } else {
+        "开启键鼠跨屏"
+    };
+    let toggle_kvm = make_icon_item(
         app,
         "toggle-kvm",
-        "开启键鼠跨屏 (KVM)",
+        kvm_label,
         true,
-        snapshot.kvm_enabled,
-        None::<&str>,
+        tauri::include_image!("icons/menu-kvm.png"),
+        None,
     )?;
 
     let local_clip = snapshot
@@ -988,10 +1526,15 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .find(|node| node.is_local)
         .map(|node| node.clipboard_mode)
         .unwrap_or(ClipboardSyncMode::Bidirectional);
+    let clip_summary = match local_clip {
+        ClipboardSyncMode::Bidirectional => "剪贴板同步 · 双向",
+        ClipboardSyncMode::SendOnly => "剪贴板同步 · 仅发",
+        ClipboardSyncMode::Paused => "剪贴板同步 · 暂停",
+    };
     let clip_bi = CheckMenuItem::with_id(
         app,
         "clip::bidirectional",
-        "剪贴板：双向同步",
+        "双向自动同步",
         true,
         local_clip == ClipboardSyncMode::Bidirectional,
         None::<&str>,
@@ -999,7 +1542,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let clip_send = CheckMenuItem::with_id(
         app,
         "clip::send_only",
-        "剪贴板：仅发不收",
+        "仅发不收",
         true,
         local_clip == ClipboardSyncMode::SendOnly,
         None::<&str>,
@@ -1007,38 +1550,157 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let clip_paused = CheckMenuItem::with_id(
         app,
         "clip::paused",
-        "剪贴板：已暂停",
+        "暂停同步",
         true,
         local_clip == ClipboardSyncMode::Paused,
         None::<&str>,
     )?;
-    let panic = MenuItem::with_id(app, "panic", "紧急释放控制 (Panic)", true, None::<&str>)?;
+    let clip_menu = make_icon_submenu(
+        app,
+        "submenu-clipboard",
+        clip_summary,
+        &[&clip_bi, &clip_send, &clip_paused],
+        tauri::include_image!("icons/menu-clipboard.png"),
+    )?;
+
+    let panic = make_icon_item(
+        app,
+        "panic",
+        "紧急释放控制",
+        true,
+        tauri::include_image!("icons/menu-panic.png"),
+        Some("Ctrl+Alt+Shift+Escape"),
+    )?;
+
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let toggle_hud = CheckMenuItem::with_id(
+        app,
+        "toggle-hud",
+        "切屏浮动提示 (HUD)",
+        true,
+        state.show_switch_hud.load(Ordering::Relaxed),
+        None::<&str>,
+    )?;
+    let toggle_autostart = CheckMenuItem::with_id(
+        app,
+        "toggle-autostart",
+        "开机静默自启",
+        true,
+        is_autostart_enabled(app),
+        None::<&str>,
+    )?;
+    let toggle_close_light = CheckMenuItem::with_id(
+        app,
+        "toggle-close-lightweight",
+        "关闭窗口转轻量模式",
+        true,
+        state.close_to_lightweight.load(Ordering::Relaxed),
+        None::<&str>,
+    )?;
+    let prefs_menu = make_icon_submenu(
+        app,
+        "submenu-prefs",
+        "偏好设置",
+        &[&toggle_hud, &toggle_autostart, &toggle_close_light],
+        tauri::include_image!("icons/menu-settings.png"),
+    )?;
+    let open_receive_dir = make_icon_item(
+        app,
+        "open-receive-dir",
+        "打开接收目录",
+        true,
+        tauri::include_image!("icons/menu-folder.png"),
+        None,
+    )?;
 
     let sep3 = PredefinedMenuItem::separator(app)?;
-    let toggle_mini = MenuItem::with_id(app, "toggle-mini", "轻量控制台 (Mini)", true, None::<&str>)?;
-    let show = MenuItem::with_id(app, "show", "打开完整主界面", true, None::<&str>)?;
-    let check_update = MenuItem::with_id(app, "check-update", "检查应用更新", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "彻底退出 MeshDesk", true, None::<&str>)?;
+    let toggle_mini = make_icon_item(
+        app,
+        "toggle-mini",
+        "轻量控制台",
+        true,
+        tauri::include_image!("icons/menu-mini.png"),
+        Some("CmdOrCtrl+Shift+M"),
+    )?;
+    let show = make_icon_item(
+        app,
+        "show",
+        "完整控制面板",
+        true,
+        tauri::include_image!("icons/menu-window.png"),
+        Some("CmdOrCtrl+Comma"),
+    )?;
+    let check_update = make_icon_item(
+        app,
+        "check-update",
+        format!("检查更新 · v{}", env!("CARGO_PKG_VERSION")),
+        true,
+        tauri::include_image!("icons/menu-update.png"),
+        None,
+    )?;
 
-    let mut refs: Vec<&dyn IsMenuItem<tauri::Wry>> = Vec::new();
-    refs.push(&header);
-    refs.push(&sep1);
-    for item in &node_items {
-        refs.push(item);
+    let sep4 = PredefinedMenuItem::separator(app)?;
+    let quit = make_icon_item(
+        app,
+        "quit",
+        "退出 MeshDesk",
+        true,
+        tauri::include_image!("icons/menu-quit.png"),
+        Some("CmdOrCtrl+Q"),
+    )?;
+
+    Menu::with_items(
+        app,
+        &[
+            &header,
+            &sep1,
+            &devices_menu,
+            &toggle_kvm,
+            &clip_menu,
+            &panic,
+            &sep2,
+            &prefs_menu,
+            &open_receive_dir,
+            &sep3,
+            &toggle_mini,
+            &show,
+            &check_update,
+            &sep4,
+            &quit,
+        ],
+    )
+}
+
+fn refresh_tray_icon(app: &AppHandle) {
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return;
+    };
+    let active = state.runtime.state_snapshot().kvm_enabled;
+    let prev = state.last_tray_active.swap(active, Ordering::Relaxed);
+    if prev == active {
+        return;
     }
-    refs.push(&sep2);
-    refs.push(&toggle_kvm);
-    refs.push(&clip_bi);
-    refs.push(&clip_send);
-    refs.push(&clip_paused);
-    refs.push(&panic);
-    refs.push(&sep3);
-    refs.push(&toggle_mini);
-    refs.push(&show);
-    refs.push(&check_update);
-    refs.push(&quit);
-
-    Menu::with_items(app, &refs)
+    let Some(tray) = app.tray_by_id("meshdesk-tray") else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let icon = if active {
+            tauri::include_image!("icons/tray-template.png")
+        } else {
+            tauri::include_image!("icons/tray-template-paused.png")
+        };
+        let _ = tray.set_icon_templated(Some(icon));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let icon = if active {
+            tauri::include_image!("icons/tray-color.png")
+        } else {
+            tauri::include_image!("icons/tray-color-paused.png")
+        };
+        let _ = tray.set_icon(Some(icon));
+    }
 }
 
 fn refresh_tray_menu(app: &AppHandle) {
@@ -1047,6 +1709,7 @@ fn refresh_tray_menu(app: &AppHandle) {
             let _ = tray.set_menu(Some(menu));
         }
     }
+    refresh_tray_icon(app);
 }
 
 fn handle_tray_menu(app: &AppHandle, id: &str) {
@@ -1101,6 +1764,35 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
             if let Some(state) = app.try_state::<DesktopState>() {
                 apply_panic_release(&state);
                 refresh_tray_menu(app);
+            }
+        }
+        "toggle-hud" => {
+            if let Some(state) = app.try_state::<DesktopState>() {
+                let next = !state.show_switch_hud.load(Ordering::Relaxed);
+                state.show_switch_hud.store(next, Ordering::Relaxed);
+                let _ = state.runtime.set_desktop_preferences(state.current_prefs());
+                refresh_tray_menu(app);
+            }
+        }
+        "toggle-close-lightweight" => {
+            if let Some(state) = app.try_state::<DesktopState>() {
+                let next = !state.close_to_lightweight.load(Ordering::Relaxed);
+                state.close_to_lightweight.store(next, Ordering::Relaxed);
+                let _ = state.runtime.set_desktop_preferences(state.current_prefs());
+                refresh_tray_menu(app);
+            }
+        }
+        "toggle-autostart" => {
+            let next = !is_autostart_enabled(app);
+            let mgr = app.autolaunch();
+            let _ = if next { mgr.enable() } else { mgr.disable() };
+            refresh_tray_menu(app);
+        }
+        "open-receive-dir" => {
+            if let Some(state) = app.try_state::<DesktopState>() {
+                let dir = state.runtime.receive_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = reveal_path_on_host(dir);
             }
         }
         "check-update" => {
@@ -1179,9 +1871,21 @@ pub fn run() {
     init_tracing();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if !argv.iter().any(|arg| arg == "--lightweight" || arg == "--minimized") {
+                show_main_window(app);
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--lightweight"]),
+        ))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            let start_lightweight = std::env::args()
+                .any(|arg| arg == "--lightweight" || arg == "--minimized");
+
             let runtime = tauri::async_runtime::block_on(MeshRuntime::start(MeshStartOptions::default()))
                 .map_err(|error| -> Box<dyn std::error::Error> {
                     error!("failed to start MeshDesk runtime: {error}");
@@ -1194,6 +1898,7 @@ pub fn run() {
             let accessibility = platform::has_accessibility_permission();
             runtime.update_local_displays(displays, elevated, accessibility);
 
+            let prefs = runtime.desktop_preferences();
             let snapshot = runtime.state_snapshot();
             let controller = match KvmController::new(
                 snapshot.local_node_id.clone(),
@@ -1201,6 +1906,7 @@ pub fn run() {
                 snapshot.topology.clone(),
             ) {
                 Ok(mut controller) => {
+                    controller.set_corner_deadzone_px(prefs.edge_corner_deadzone_px);
                     match controller.start() {
                         Ok(()) => info!(
                             node = %snapshot.local_node_id,
@@ -1210,7 +1916,7 @@ pub fn run() {
                         ),
                         Err(error) => warn!(
                             %error,
-                            "KVM capture did not start; grant Accessibility permission and restart"
+                            "KVM capture did not start; grant Accessibility permission (will auto-activate)"
                         ),
                     }
                     Some(controller)
@@ -1225,14 +1931,29 @@ pub fn run() {
                 runtime: runtime.clone(),
                 controller: Mutex::new(controller),
                 quitting: AtomicBool::new(false),
-                close_to_lightweight: AtomicBool::new(true),
-                mini_pinned: AtomicBool::new(false),
+                close_to_lightweight: AtomicBool::new(prefs.close_to_lightweight),
+                mini_pinned: AtomicBool::new(prefs.mini_pinned),
+                edge_corner_deadzone_px: AtomicI32::new(prefs.edge_corner_deadzone_px),
+                show_switch_hud: AtomicBool::new(prefs.show_switch_hud),
+                hud_seq: AtomicU64::new(0),
+                last_tray_active: AtomicBool::new(snapshot.kvm_enabled),
+                last_hud_state: Mutex::new(Some((
+                    snapshot.focused_node_id.clone(),
+                    snapshot.kvm_enabled,
+                ))),
                 mini_opened_at: Mutex::new(None),
                 mini_closed_at: Mutex::new(None),
             });
             spawn_runtime_forwarder(app.handle().clone(), runtime.subscribe());
             spawn_kvm_loop(app.handle().clone());
+            spawn_env_watcher(app.handle().clone());
             build_tray(app)?;
+            if start_lightweight {
+                enter_lightweight_mode_internal(app.handle(), false);
+            } else if let Ok(main_win) = create_main_window(app.handle(), "index.html".to_string()) {
+                let _ = main_win.show();
+                let _ = main_win.set_focus();
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1270,6 +1991,10 @@ pub fn run() {
             quit_app,
             get_runtime_stats,
             set_close_to_lightweight,
+            set_autostart_enabled,
+            set_desktop_preferences,
+            open_accessibility_settings,
+            reveal_path,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MeshDesk")

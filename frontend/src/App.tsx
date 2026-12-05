@@ -153,6 +153,22 @@ function AppContent() {
       });
   }, [runtimeStats?.closeToLightweight, toast]);
 
+  const toggleAutostart = useCallback(() => {
+    const next = !(runtimeStats?.autostartEnabled ?? false);
+    void api
+      .setAutostartEnabled(next)
+      .then((saved) => {
+        setRuntimeStats((prev) => (prev ? { ...prev, autostartEnabled: saved } : prev));
+        toast(
+          saved ? "已开启开机静默自启（后台轻量）" : "已关闭开机自启",
+          "info",
+        );
+      })
+      .catch((err) => {
+        toast(`设置开机自启失败：${String(err)}`, "error");
+      });
+  }, [runtimeStats?.autostartEnabled, toast]);
+
   useEffect(() => {
     let cancelled = false;
     const poll = () => {
@@ -293,6 +309,7 @@ function AppContent() {
         runtimeStats={runtimeStats}
         onOpenUpdates={openUpdates}
         onToggleCloseToLightweight={toggleCloseToLightweight}
+        onToggleAutostart={toggleAutostart}
       />
       <ToastStack />
       <CommandPalette

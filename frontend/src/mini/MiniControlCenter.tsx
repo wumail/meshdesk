@@ -12,13 +12,15 @@ import {
   PinOff,
   Plus,
   Power,
+  Rocket,
   Send,
   ShieldAlert,
   SquareTerminal,
+  Upload,
   X,
 } from "lucide-react";
 import type { ClipboardSyncMode } from "../types/mesh";
-import { api, isTauri, type RuntimeStats } from "../lib/ipc";
+import { api, isTauri, listenFileDropEvents, type RuntimeStats } from "../lib/ipc";
 import { APP_VERSION } from "../lib/updater";
 import { clipboardModeLabel, cn, copyText, osLabel } from "../lib/utils";
 import { useMesh } from "../store/MeshProvider";
@@ -30,10 +32,61 @@ export function MiniControlCenter() {
   const { snapshot, loading, execute, toast } = useMesh();
   const [stats, setStats] = useState<RuntimeStats | null>(null);
   const [pinned, setPinned] = useState(false);
+  const [dropHoverNodeId, setDropHoverNodeId] = useState<string | null>(null);
+  const [draggingFiles, setDraggingFiles] = useState(false);
 
   useEffect(() => {
     document.title = "MeshDesk · 轻量控制台";
   }, []);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+
+    const findCardAt = (pos?: { x: number; y: number }): string | null => {
+      if (!pos) return null;
+      const hit = document.elementsFromPoint(pos.x, pos.y);
+      for (const el of hit) {
+        const card = (el as HTMLElement).closest?.("[data-drop-node-id]");
+        const id = card?.getAttribute("data-drop-node-id");
+        if (id) return id;
+      }
+      return null;
+    };
+
+    void listenFileDropEvents((event) => {
+      if (cancelled) return;
+      if (event.type === "enter" || event.type === "over") {
+        setDraggingFiles(true);
+        setDropHoverNodeId(findCardAt(event.position));
+      } else if (event.type === "leave") {
+        setDraggingFiles(false);
+        setDropHoverNodeId(null);
+      } else if (event.type === "drop") {
+        const targetId = findCardAt(event.position);
+        const paths = event.paths ?? [];
+        setDraggingFiles(false);
+        setDropHoverNodeId(null);
+        if (targetId && paths.length > 0) {
+          const targetName = snapshot?.nodes.find((n) => n.node_id === targetId)?.name ?? "目标设备";
+          void execute(() => api.sendFiles([targetId], paths), {
+            success: `已开始向 ${targetName} 发送 ${paths.length} 个文件`,
+          });
+        } else if (paths.length > 0) {
+          toast("请将文件拖放至在线的远端设备卡片上", "info");
+        }
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [execute, snapshot?.nodes, toast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -127,6 +180,21 @@ export function MiniControlCenter() {
       .catch(() => {});
   };
 
+  const toggleAutostart = () => {
+    const next = !(stats?.autostartEnabled ?? false);
+    setStats((prev) => (prev ? { ...prev, autostartEnabled: next } : prev));
+    void api
+      .setAutostartEnabled(next)
+      .then((saved) => {
+        setStats((prev) => (prev ? { ...prev, autostartEnabled: saved } : prev));
+        toast(saved ? "已开启开机静默自启（后台轻量）" : "已关闭开机自启", "info");
+      })
+      .catch((err) => {
+        setStats((prev) => (prev ? { ...prev, autostartEnabled: !next } : prev));
+        toast(`设置开机自启失败：${String(err)}`, "error");
+      });
+  };
+
   const openFull = (opts?: { view?: string; nodeId?: string; action?: string }) => {
     if (!isTauri) {
       toast("预览模式：在桌面端将立即唤起完整控制窗口", "info");
@@ -155,13 +223,31 @@ export function MiniControlCenter() {
           <span className="mini-ink text-[12.5px] font-semibold tracking-tight">
             MeshDesk
           </span>
-          <span className="mini-pill-live mono inline-flex h-[19px] items-center gap-1 rounded-full border px-2 text-[10.5px]">
+          <span
+            className="mini-pill-live mono inline-flex h-[19px] items-center gap-1 rounded-full border px-2 text-[10.5px]"
+            title="当前进程物理内存（含 Mini 弹窗；收起 Mini 后回落至纯后台低占用）"
+          >
             <span className="mini-pill-dot h-1.5 w-1.5 rounded-full" />
             轻量 {stats ? `${Math.round(stats.processRssMb)} MB` : "模式"}
           </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            className={cn(
+              "icon-btn h-6 w-6",
+              stats?.autostartEnabled && "mini-pin-active",
+            )}
+            onClick={toggleAutostart}
+            title={
+              stats?.autostartEnabled
+                ? "已开启开机静默自启（点击关闭）"
+                : "开启开机静默自启（后台轻量）"
+            }
+          >
+            <Rocket size={12} />
+          </button>
           <button
             type="button"
             className={cn(
@@ -280,12 +366,43 @@ export function MiniControlCenter() {
               const tel = snapshot.telemetry[node.node_id];
               const gpu = tel?.gpus?.[0];
               const online = node.status === "online";
+              const dropEligible = !node.is_local && online;
+              const isDropHover = dropEligible && dropHoverNodeId === node.node_id;
 
               return (
                 <div
                   key={node.node_id}
+                  data-drop-node-id={dropEligible ? node.node_id : undefined}
                   role="button"
                   tabIndex={0}
+                  onDragOver={
+                    dropEligible
+                      ? (event) => {
+                          event.preventDefault();
+                          setDraggingFiles(true);
+                          setDropHoverNodeId(node.node_id);
+                        }
+                      : undefined
+                  }
+                  onDragLeave={
+                    dropEligible
+                      ? () => {
+                          setDropHoverNodeId((prev) => (prev === node.node_id ? null : prev));
+                        }
+                      : undefined
+                  }
+                  onDrop={
+                    dropEligible
+                      ? (event) => {
+                          event.preventDefault();
+                          setDraggingFiles(false);
+                          setDropHoverNodeId(null);
+                          if (!isTauri) {
+                            toast(`预览模式：将向 ${node.name} 直传拖入的文件`, "info");
+                          }
+                        }
+                      : undefined
+                  }
                   onClick={() => {
                     if (!online) return;
                     void execute(() => api.focusNode(node.node_id), {
@@ -300,12 +417,15 @@ export function MiniControlCenter() {
                   }}
                   className={cn(
                     "group flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition",
-                    isFocused && snapshot.kvm_enabled
-                      ? "mini-node-row mini-node-row-focused"
-                      : isFocused
-                        ? "mini-node-row mini-node-row-selected"
-                        : "mini-node-row",
+                    isDropHover
+                      ? "mini-node-row mini-node-row-drop"
+                      : isFocused && snapshot.kvm_enabled
+                        ? "mini-node-row mini-node-row-focused"
+                        : isFocused
+                          ? "mini-node-row mini-node-row-selected"
+                          : "mini-node-row",
                     !online && "opacity-55",
+                    draggingFiles && !dropEligible && "opacity-45",
                   )}
                 >
                   <NodeGlyph
@@ -347,7 +467,12 @@ export function MiniControlCenter() {
                     </div>
                   </div>
 
-                  {online ? (
+                  {isDropHover ? (
+                    <span className="mini-accent-link inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium">
+                      <Upload size={11} />
+                      <span>松开直传</span>
+                    </span>
+                  ) : online ? (
                     <button
                       type="button"
                       className="icon-btn h-6 w-6 shrink-0"

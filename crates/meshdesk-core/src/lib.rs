@@ -13,7 +13,7 @@ pub mod transfer;
 
 pub use meshdesk_proto;
 
-pub use config::{ConfigStore, MeshConfigOptions, PersistedConfig, TrustedPeer};
+pub use config::{ConfigStore, DesktopPreferences, MeshConfigOptions, PersistedConfig, TrustedPeer};
 pub use runtime::{MeshRuntime, MeshRuntimeEvent, MeshStartOptions};
 pub use tls::TlsIdentity;
 

@@ -1,5 +1,6 @@
 import { Plus, ShieldAlert, ShieldCheck, SquareTerminal, Wifi } from "lucide-react";
 import type { DiscoveredPeer } from "../types/mesh";
+import { api, isTauri } from "../lib/ipc";
 import { cn, osLabel, pct } from "../lib/utils";
 import { useMesh } from "../store/MeshProvider";
 import { NodeGlyph } from "./NodeVisuals";
@@ -11,7 +12,7 @@ export function DeviceSidebar({
   onOpenPairing: (peer?: DiscoveredPeer) => void;
   onOpenTerminal: (nodeId: string) => void;
 }) {
-  const { snapshot, selectedNodeId, setSelectedNodeId } = useMesh();
+  const { snapshot, selectedNodeId, setSelectedNodeId, toast } = useMesh();
   if (!snapshot) return null;
 
   const nodes = snapshot.nodes;
@@ -197,16 +198,38 @@ export function DeviceSidebar({
             )}
             <span>{privilegeLabel}</span>
           </span>
-          <span
-            className={cn(
-              "native-badge h-[20px] px-1.5",
-              privilegeOk
-                ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
-                : "border-amber-500/25 bg-amber-500/10 text-amber-300",
-            )}
-          >
-            {privilegeOk ? "已授权" : "待授权"}
-          </span>
+          {!privilegeOk && local?.os === "mac_os" ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (!isTauri) {
+                  toast("预览模式：在桌面端将打开 macOS「辅助功能」设置并自动检测生效", "info");
+                  return;
+                }
+                void api
+                  .openAccessibilitySettings()
+                  .then(() =>
+                    toast("已打开系统设置 → 辅助功能，勾选 MeshDesk 后将自动生效（无需重启）", "info"),
+                  )
+                  .catch((err) => toast(`打开设置失败：${String(err)}`, "error"));
+              }}
+              className="native-badge h-[20px] cursor-pointer border-amber-500/35 bg-amber-500/15 px-1.5 text-amber-200 transition hover:bg-amber-500/25"
+              title="点击打开「系统设置 → 隐私与安全性 → 辅助功能」"
+            >
+              去授权 →
+            </button>
+          ) : (
+            <span
+              className={cn(
+                "native-badge h-[20px] px-1.5",
+                privilegeOk
+                  ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                  : "border-amber-500/25 bg-amber-500/10 text-amber-300",
+              )}
+            >
+              {privilegeOk ? "已授权" : "待授权"}
+            </span>
+          )}
         </div>
 
         {snapshot.discovered.length > 0 ? (

@@ -4,15 +4,19 @@ import "./index.css";
 
 const App = lazy(() => import("./App"));
 const MiniApp = lazy(() => import("./mini/MiniApp"));
+const HudApp = lazy(() => import("./hud/HudApp"));
 
 const params =
   typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
-const isMini = params?.get("mode") === "mini";
+const mode = params?.get("mode");
+const isMini = mode === "mini";
+const isHud = mode === "hud";
 
-if (isMini && typeof document !== "undefined") {
+if ((isMini || isHud) && typeof document !== "undefined") {
   const el = document.documentElement;
   el.classList.remove("dark");
   el.classList.add("mini-mode");
+  if (isHud) el.classList.add("hud-mode");
   if (params?.get("vibrancy") === "macos") {
     el.classList.add("mini-vibrancy");
   }
@@ -27,11 +31,13 @@ createRoot(document.getElementById("root")!).render(
     <Suspense
       fallback={
         <div
-          className={isMini ? "h-screen w-screen bg-transparent" : "h-screen w-screen bg-[#0d0f13]"}
+          className={
+            isMini || isHud ? "h-screen w-screen bg-transparent" : "h-screen w-screen bg-[#0d0f13]"
+          }
         />
       }
     >
-      {isMini ? <MiniApp /> : <App />}
+      {isHud ? <HudApp /> : isMini ? <MiniApp /> : <App />}
     </Suspense>
   </StrictMode>,
 );

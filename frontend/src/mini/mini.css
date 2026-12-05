@@ -82,9 +82,9 @@ html.mini-mode {
 }
 
 html.mini-mode.mini-vibrancy {
-  --m-shell-bg: rgba(255, 255, 255, 0.16);
-  --m-shell-ring: rgba(255, 255, 255, 0.62);
-  --m-chrome-bg: rgba(255, 255, 255, 0.24);
+  --m-shell-bg: rgba(255, 255, 255, 0.14);
+  --m-shell-ring: rgba(255, 255, 255, 0.56);
+  --m-chrome-bg: rgba(255, 255, 255, 0.22);
   --m-card-bg: rgba(255, 255, 255, 0.44);
   --m-card-hover: rgba(255, 255, 255, 0.64);
 }
@@ -165,7 +165,7 @@ html.mini-mode.mini-vibrancy {
   }
 
   html.mini-mode.mini-vibrancy:not([data-mini-theme="light"]) {
-    --m-shell-bg: rgba(20, 23, 30, 0.26);
+    --m-shell-bg: rgba(20, 23, 30, 0.24);
     --m-shell-ring: rgba(255, 255, 255, 0.16);
     --m-chrome-bg: rgba(255, 255, 255, 0.045);
     --m-card-bg: rgba(255, 255, 255, 0.075);
@@ -248,7 +248,7 @@ html.mini-mode[data-mini-theme="dark"] {
 }
 
 html.mini-mode.mini-vibrancy[data-mini-theme="dark"] {
-  --m-shell-bg: rgba(20, 23, 30, 0.26);
+  --m-shell-bg: rgba(20, 23, 30, 0.24);
   --m-shell-ring: rgba(255, 255, 255, 0.16);
   --m-chrome-bg: rgba(255, 255, 255, 0.045);
   --m-card-bg: rgba(255, 255, 255, 0.075);
@@ -272,10 +272,12 @@ html.mini-mode #root {
 }
 
 html.mini-mode.mini-vibrancy .mini-shell {
-  border-radius: 16px;
+  border-radius: 0;
+  box-shadow: none;
 }
 
 html.mini-mode:not(.mini-vibrancy) .mini-shell {
+  border-radius: 16px;
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
 }
@@ -362,6 +364,32 @@ html.mini-mode:not(.mini-vibrancy) .mini-shell {
 .mini-node-row-selected {
   border-color: var(--m-accent-border);
   background: var(--m-accent-bg);
+}
+
+.mini-node-row-drop {
+  border-color: #3b82f6 !important;
+  border-style: dashed !important;
+  background: var(--m-accent-bg) !important;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
+}
+
+.mini-hud-pill {
+  background: var(--m-shell-bg);
+  color: var(--m-ink);
+  border-radius: 999px;
+  border: 1px solid var(--m-shell-ring);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--m-inset-highlight);
+}
+
+html.mini-mode.mini-vibrancy .mini-hud-pill {
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+
+html.mini-mode:not(.mini-vibrancy) .mini-hud-pill {
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
 }
 
 .mini-clip-preview {

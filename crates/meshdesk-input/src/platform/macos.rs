@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -27,7 +27,7 @@ use crate::keymap::{
     modifiers_to_mac_flags, CGEventFlags,
 };
 use crate::platform::{now_millis, CapturedInput, InputCapture, InputInjector};
-use crate::remap::is_panic_hotkey;
+use crate::remap::{hotkey_slot_from_key, is_panic_hotkey};
 
 type CGEventRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;
@@ -369,12 +369,14 @@ struct CaptureState {
     remote: AtomicBool,
     running: AtomicBool,
     warping: AtomicBool,
+    slot_mask: AtomicU16,
     run_loop: AtomicUsize,
     tap: AtomicUsize,
     anchor: Mutex<CGPoint>,
     last_location: Mutex<CGPoint>,
     modifier_down: Mutex<BTreeMap<u16, bool>>,
     app_cache: Mutex<Option<(Option<String>, Instant)>>,
+    bounds_cache: Mutex<Option<(CGRect, Instant)>>,
 }
 
 impl CaptureState {
@@ -384,12 +386,14 @@ impl CaptureState {
             remote: AtomicBool::new(false),
             running: AtomicBool::new(false),
             warping: AtomicBool::new(false),
+            slot_mask: AtomicU16::new(0),
             run_loop: AtomicUsize::new(0),
             tap: AtomicUsize::new(0),
             anchor: Mutex::new(CGPoint::default()),
             last_location: Mutex::new(CGPoint::default()),
             modifier_down: Mutex::new(BTreeMap::new()),
             app_cache: Mutex::new(None),
+            bounds_cache: Mutex::new(None),
         }
     }
 
@@ -403,10 +407,30 @@ impl CaptureState {
             event,
             foreground_app: app,
             timestamp_ms: now_millis(),
+            local_cursor: None,
         };
         if let Some(cb) = self.callback.lock().as_mut() {
             cb(input);
         }
+    }
+
+    fn emit_local_move(&self, x: i32, y: i32, dx: i32, dy: i32) {
+        let input = CapturedInput::local_move(x, y, dx, dy);
+        if let Some(cb) = self.callback.lock().as_mut() {
+            cb(input);
+        }
+    }
+
+    fn virtual_bounds_cached(&self) -> CGRect {
+        let mut cache = self.bounds_cache.lock();
+        if let Some((bounds, at)) = *cache {
+            if at.elapsed() < Duration::from_secs(2) {
+                return bounds;
+            }
+        }
+        let bounds = virtual_bounds();
+        *cache = Some((bounds, Instant::now()));
+        bounds
     }
 
     fn foreground_app_cached(&self) -> Option<String> {
@@ -530,6 +554,23 @@ impl InputCapture for MacInputCapture {
                 CGAssociateMouseAndMouseCursorPosition(1);
             }
         }
+    }
+
+    fn set_hotkey_slot_mask(&self, mask: u16) {
+        self.state.slot_mask.store(mask, Ordering::Relaxed);
+    }
+
+    fn set_local_cursor_pos(&self, x: i32, y: i32) {
+        let pt = CGPoint {
+            x: x as f64,
+            y: y as f64,
+        };
+        self.state.warping.store(true, Ordering::SeqCst);
+        unsafe {
+            CGWarpMouseCursorPosition(pt);
+        }
+        *self.state.last_location.lock() = pt;
+        self.state.warping.store(false, Ordering::SeqCst);
     }
 
     fn stop(&self) {
@@ -690,11 +731,39 @@ unsafe extern "C" fn event_tap_callback(
                 state.emit(InputEvent::LeaveFocus, false);
                 return ptr::null_mut();
             }
+            if let Some(slot) = hotkey_slot_from_key(key, mods) {
+                if (state.slot_mask.load(Ordering::Relaxed) & (1u16 << slot)) != 0 {
+                    state.emit(InputEvent::Key { key, down: true, mods }, false);
+                    return ptr::null_mut();
+                }
+            }
         }
     }
 
     if !state.remote.load(Ordering::SeqCst) {
-        // Local delivery proceeds normally.
+        // Check outer screen edges in local mode for seamless cursor crossing,
+        // while keeping native local cursor movement untouched.
+        if matches!(
+            event_type,
+            kCGEventMouseMoved
+                | kCGEventLeftMouseDragged
+                | kCGEventRightMouseDragged
+                | kCGEventOtherMouseDragged
+        ) {
+            let loc = unsafe { CGEventGetLocation(event) };
+            let bounds = state.virtual_bounds_cached();
+            let near_edge = loc.x <= bounds.origin.x + 5.0
+                || loc.x >= bounds.origin.x + bounds.size.width - 6.0
+                || loc.y <= bounds.origin.y + 5.0
+                || loc.y >= bounds.origin.y + bounds.size.height - 6.0;
+            if near_edge {
+                let dx = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventDeltaX) } as i32;
+                let dy = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventDeltaY) } as i32;
+                if dx != 0 || dy != 0 {
+                    state.emit_local_move(loc.x.round() as i32, loc.y.round() as i32, dx, dy);
+                }
+            }
+        }
         return event;
     }
 

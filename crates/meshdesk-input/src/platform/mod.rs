@@ -24,6 +24,9 @@ pub struct CapturedInput {
     pub event: InputEvent,
     pub foreground_app: Option<String>,
     pub timestamp_ms: u64,
+    /// Present for local-mode edge-probe pointer events so the controller can
+    /// detect when the local cursor pushes across an outer screen edge.
+    pub local_cursor: Option<(i32, i32)>,
 }
 
 impl CapturedInput {
@@ -32,6 +35,7 @@ impl CapturedInput {
             event,
             foreground_app: None,
             timestamp_ms: now_millis(),
+            local_cursor: None,
         }
     }
 
@@ -45,6 +49,17 @@ impl CapturedInput {
             event,
             foreground_app,
             timestamp_ms: now_millis(),
+            local_cursor: None,
+        }
+    }
+
+    /// Construct a local-mode pointer sample for edge-crossing detection.
+    pub fn local_move(x: i32, y: i32, dx: i32, dy: i32) -> Self {
+        Self {
+            event: InputEvent::MouseMoveRel { dx, dy },
+            foreground_app: None,
+            timestamp_ms: now_millis(),
+            local_cursor: Some((x, y)),
         }
     }
 }
@@ -64,6 +79,10 @@ pub trait InputCapture: Send {
     /// to the remote node. Implementations must always keep the panic hotkey
     /// working.
     fn set_capture_remote(&self, active: bool);
+    /// Bitmask (`1 << slot` for slots `1..=9`) of active `Opt/Alt+1..9` focus slots.
+    fn set_hotkey_slot_mask(&self, _mask: u16) {}
+    /// Warp the local OS cursor to `(x, y)` (used when returning from remote).
+    fn set_local_cursor_pos(&self, _x: i32, _y: i32) {}
     fn stop(&self);
     fn is_running(&self) -> bool {
         false

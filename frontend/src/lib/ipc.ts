@@ -29,7 +29,18 @@ export interface RuntimeStats {
   lightweightMode: boolean;
   closeToLightweight: boolean;
   miniPinned: boolean;
+  autostartEnabled: boolean;
+  edgeCornerDeadzonePx: number;
+  showSwitchHud: boolean;
+  receiveDir: string;
   connectedPeers: number;
+}
+
+export interface DesktopPreferencesPatch {
+  closeToLightweight?: boolean;
+  miniPinned?: boolean;
+  edgeCornerDeadzonePx?: number;
+  showSwitchHud?: boolean;
 }
 
 export interface MainWindowTarget {
@@ -277,6 +288,35 @@ export const api = {
       : mock.setCloseToLightweight(enabled);
   },
 
+  setAutostartEnabled(enabled: boolean): Promise<boolean> {
+    return isTauri
+      ? invoke<boolean>("set_autostart_enabled", { enabled })
+      : mock.setAutostartEnabled(enabled);
+  },
+
+  setDesktopPreferences(patch: DesktopPreferencesPatch): Promise<RuntimeStats> {
+    return isTauri
+      ? invoke<RuntimeStats>("set_desktop_preferences", {
+          closeToLightweight: patch.closeToLightweight ?? null,
+          miniPinned: patch.miniPinned ?? null,
+          edgeCornerDeadzonePx: patch.edgeCornerDeadzonePx ?? null,
+          showSwitchHud: patch.showSwitchHud ?? null,
+        })
+      : mock.setDesktopPreferences(patch);
+  },
+
+  openAccessibilitySettings(): Promise<void> {
+    return isTauri
+      ? invoke<void>("open_accessibility_settings")
+      : mock.openAccessibilitySettings();
+  },
+
+  revealPath(path?: string | null): Promise<void> {
+    return isTauri
+      ? invoke<void>("reveal_path", { path: path ?? null })
+      : mock.revealPath(path);
+  },
+
   // Events ---------------------------------------------------------------------
   async onEvent<T>(event: MeshEventName, handler: (payload: T) => void): Promise<Unlisten> {
     return isTauri ? tauriOn(event, handler) : mockOn(event, handler);
@@ -291,19 +331,56 @@ export const api = {
  * Tauri v2 webview drag-drop. In a normal browser this is a no-op and the page
  * uses HTML5 drop events + a file input instead.
  */
-export async function listenFileDrop(
-  callback: (paths: string[]) => void,
+export interface WebviewDragDropPayload {
+  type: "enter" | "over" | "drop" | "leave";
+  paths?: string[];
+  position?: { x: number; y: number };
+}
+
+export async function listenFileDropEvents(
+  callback: (event: WebviewDragDropPayload) => void,
 ): Promise<Unlisten> {
   if (!isTauri) return () => {};
   try {
     const { getCurrentWebview } = await import("@tauri-apps/api/webview");
     return await getCurrentWebview().onDragDropEvent((event) => {
-      if (event.payload.type === "drop") callback(event.payload.paths);
+      const payload = event.payload;
+      const dpr = window.devicePixelRatio || 1;
+      if (payload.type === "enter") {
+        callback({
+          type: "enter",
+          paths: payload.paths,
+          position: { x: payload.position.x / dpr, y: payload.position.y / dpr },
+        });
+      } else if (payload.type === "over") {
+        callback({
+          type: "over",
+          position: { x: payload.position.x / dpr, y: payload.position.y / dpr },
+        });
+      } else if (payload.type === "drop") {
+        callback({
+          type: "drop",
+          paths: payload.paths,
+          position: { x: payload.position.x / dpr, y: payload.position.y / dpr },
+        });
+      } else {
+        callback({ type: "leave" });
+      }
     });
   } catch (error) {
-    console.warn("[meshdesk] webview drag-drop unavailable, using HTML5 fallback", error);
+    console.warn("[meshdesk] webview drag-drop unavailable", error);
     return () => {};
   }
+}
+
+export async function listenFileDrop(
+  callback: (paths: string[]) => void,
+): Promise<Unlisten> {
+  return listenFileDropEvents((event) => {
+    if (event.type === "drop" && event.paths) {
+      callback(event.paths);
+    }
+  });
 }
 
 export { mock as mockBackend };

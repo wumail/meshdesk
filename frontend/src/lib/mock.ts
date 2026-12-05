@@ -609,6 +609,9 @@ export class MockBackend {
   private seq = 0;
   private closeToLightweight = true;
   private miniPinned = false;
+  private autostartEnabled = false;
+  private edgeCornerDeadzonePx = 48;
+  private showSwitchHud = true;
 
   constructor() {
     this.state = seedState();
@@ -1638,6 +1641,10 @@ export class MockBackend {
     lightweightMode: boolean;
     closeToLightweight: boolean;
     miniPinned: boolean;
+    autostartEnabled: boolean;
+    edgeCornerDeadzonePx: number;
+    showSwitchHud: boolean;
+    receiveDir: string;
     connectedPeers: number;
   }> {
     return {
@@ -1645,6 +1652,10 @@ export class MockBackend {
       lightweightMode: true,
       closeToLightweight: this.closeToLightweight,
       miniPinned: this.miniPinned,
+      autostartEnabled: this.autostartEnabled,
+      edgeCornerDeadzonePx: this.edgeCornerDeadzonePx,
+      showSwitchHud: this.showSwitchHud,
+      receiveDir: "~/Downloads/MeshDesk",
       connectedPeers: this.state.nodes.filter((n) => !n.is_local && n.status === "online").length,
     };
   }
@@ -1657,6 +1668,40 @@ export class MockBackend {
   async setMiniPinned(pinned: boolean): Promise<boolean> {
     this.miniPinned = pinned;
     return pinned;
+  }
+
+  async setAutostartEnabled(enabled: boolean): Promise<boolean> {
+    this.autostartEnabled = enabled;
+    return enabled;
+  }
+
+  async setDesktopPreferences(patch: {
+    closeToLightweight?: boolean;
+    miniPinned?: boolean;
+    edgeCornerDeadzonePx?: number;
+    showSwitchHud?: boolean;
+  }) {
+    if (patch.closeToLightweight !== undefined) {
+      this.closeToLightweight = patch.closeToLightweight;
+    }
+    if (patch.miniPinned !== undefined) {
+      this.miniPinned = patch.miniPinned;
+    }
+    if (patch.edgeCornerDeadzonePx !== undefined) {
+      this.edgeCornerDeadzonePx = patch.edgeCornerDeadzonePx;
+    }
+    if (patch.showSwitchHud !== undefined) {
+      this.showSwitchHud = patch.showSwitchHud;
+    }
+    return this.getRuntimeStats();
+  }
+
+  async openAccessibilitySettings(): Promise<void> {
+    /* preview stub */
+  }
+
+  async revealPath(_path?: string | null): Promise<void> {
+    /* preview stub */
   }
 
   async enterLightweightMode(_showMini = true): Promise<void> {

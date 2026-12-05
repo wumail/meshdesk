@@ -15,8 +15,10 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-updater = "2"
+tauri-plugin-autostart = "2"
 tauri-plugin-process = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
 meshdesk-proto = { workspace = true }
 meshdesk-core = { workspace = true }
 meshdesk-input = { workspace = true }
@@ -26,6 +28,11 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", features = ["objc2-quartz-core", "NSWindow", "NSView", "NSColor", "NSResponder"] }
+objc2-foundation = { version = "0.3", features = ["NSArray"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 [features]
 default = []

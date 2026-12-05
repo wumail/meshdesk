@@ -25,7 +25,7 @@ pub use platform::{
     InputCapture, InputInjector, NullCapture, NullInjector, PlatformCapabilities,
 };
 pub use remap::{
-    default_matrix_config, is_panic_hotkey, swap_modifiers, RemapEngine, StuckKeyGuard,
-    TERMINAL_APP_FILTER,
+    default_matrix_config, hotkey_slot_from_key, is_panic_hotkey, swap_modifiers, RemapEngine,
+    StuckKeyGuard, TERMINAL_APP_FILTER,
 };
 pub use topology::{CanvasRect, StepResult, TopologyRouter};

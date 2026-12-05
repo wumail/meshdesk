@@ -3,7 +3,7 @@
 
 use crate::audit::{self, AuditStore, PlatformAuditState};
 use crate::clipboard::ClipboardManager;
-use crate::config::{ConfigStore, MeshConfigOptions, TrustedPeer};
+use crate::config::{ConfigStore, DesktopPreferences, MeshConfigOptions, TrustedPeer};
 use crate::discovery::{DiscoveryEvent, DiscoveryManager};
 use crate::pty::{self, PtyEvent, PtyManager, TaskManager};
 use crate::telemetry::TelemetryCollector;
@@ -126,6 +126,7 @@ struct RuntimeInner {
     input_port: AtomicU16,
     event_tx: broadcast::Sender<MeshRuntimeEvent>,
     peers: Mutex<HashMap<NodeId, PeerConn>>,
+    dialing: Mutex<HashSet<NodeId>>,
     discovered: Mutex<Vec<DiscoveredPeer>>,
     isolated: Mutex<HashSet<NodeId>>,
     focused: Mutex<String>,
@@ -276,6 +277,7 @@ impl MeshRuntime {
             input_port: AtomicU16::new(input_port),
             event_tx,
             peers: Mutex::new(peers),
+            dialing: Mutex::new(HashSet::new()),
             discovered: Mutex::new(Vec::new()),
             isolated: Mutex::new(HashSet::new()),
             focused: Mutex::new(node_id.clone()),
@@ -309,6 +311,7 @@ impl MeshRuntime {
         spawn_pty_forwarder(inner.clone(), pty_event_rx);
         spawn_telemetry_loop(inner.clone());
         spawn_heartbeat_loop(inner.clone());
+        spawn_reconnect_loop(inner.clone());
         spawn_audit_watcher(inner.clone());
 
         if !options.disable_mdns {
@@ -368,6 +371,14 @@ impl MeshRuntime {
 
     pub fn receive_dir(&self) -> PathBuf {
         self.inner.transfers.receive_dir().to_path_buf()
+    }
+
+    pub fn desktop_preferences(&self) -> DesktopPreferences {
+        self.inner.config.desktop_preferences()
+    }
+
+    pub fn set_desktop_preferences(&self, prefs: DesktopPreferences) -> Result<DesktopPreferences> {
+        self.inner.config.set_desktop_preferences(prefs)
     }
 
     pub fn state_snapshot(&self) -> MeshStateSnapshot {
@@ -552,9 +563,7 @@ impl MeshRuntime {
 
     pub fn set_lightweight_mode(&self, enabled: bool) {
         self.inner.lightweight_mode.store(enabled, Ordering::Relaxed);
-        if enabled {
-            self.inner.clipboard.trim_for_lightweight();
-        }
+        self.inner.clipboard.set_lightweight_mode(enabled);
     }
 
     pub fn is_lightweight_mode(&self) -> bool {
@@ -1883,18 +1892,200 @@ async fn peer_read_loop<R: AsyncRead + Unpin>(
     conn_id: String,
 ) {
     loop {
-        match read_frame(&mut reader).await {
-            Ok(Some(message)) => {
+        match tokio::time::timeout(StdDuration::from_secs(20), read_frame(&mut reader)).await {
+            Ok(Ok(Some(message))) => {
                 handle_wire(inner.clone(), Some(&node_id), &conn_id, message).await;
             }
-            Ok(None) => break,
-            Err(error) => {
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
                 tracing::debug!(peer = %node_id, "peer read loop ended: {error}");
+                break;
+            }
+            Err(_) => {
+                tracing::debug!(peer = %node_id, "peer read timed out waiting for heartbeat/traffic; marking offline");
                 break;
             }
         }
     }
     inner.mark_offline(&node_id, &conn_id);
+}
+
+struct DialGuard {
+    inner: Arc<RuntimeInner>,
+    node_id: NodeId,
+}
+
+impl Drop for DialGuard {
+    fn drop(&mut self) {
+        self.inner
+            .dialing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&self.node_id);
+    }
+}
+
+async fn dial_trusted_peer(inner: Arc<RuntimeInner>, peer: TrustedPeer) {
+    if inner.shutdown_flag.load(Ordering::Relaxed)
+        || inner.is_isolated(&peer.node_id)
+        || inner.peer_online(&peer.node_id)
+    {
+        return;
+    }
+    {
+        let mut dialing = inner
+            .dialing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !dialing.insert(peer.node_id.clone()) {
+            return;
+        }
+    }
+    let _guard = DialGuard {
+        inner: inner.clone(),
+        node_id: peer.node_id.clone(),
+    };
+
+    let client_config = inner
+        .identity
+        .client_config(vec![peer.cert_fingerprint.clone()], false);
+    let tcp = match tokio::time::timeout(
+        StdDuration::from_secs(5),
+        TcpStream::connect((peer.addr.as_str(), peer.control_port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        _ => return,
+    };
+    tcp.set_nodelay(true).ok();
+    let Ok(server_name) = ServerName::try_from(peer.addr.clone()) else {
+        return;
+    };
+    let connector = TlsConnector::from(client_config);
+    let tls = match tokio::time::timeout(
+        StdDuration::from_secs(5),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    {
+        Ok(Ok(tls)) => tls,
+        _ => return,
+    };
+
+    let (mut reader, mut writer) = tokio::io::split(tls);
+    let hello = MeshWireMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node: inner.local_node_info(),
+        cert_fingerprint: inner.identity.fingerprint.clone(),
+    };
+    if write_frame(&mut writer, &hello).await.is_err() {
+        return;
+    }
+    let reply = match tokio::time::timeout(StdDuration::from_secs(5), read_frame(&mut reader)).await
+    {
+        Ok(Ok(Some(msg))) => msg,
+        _ => return,
+    };
+    let MeshWireMessage::Hello {
+        protocol_version,
+        mut node,
+        cert_fingerprint,
+    } = reply
+    else {
+        return;
+    };
+    if protocol_version != PROTOCOL_VERSION
+        || node.node_id != peer.node_id
+        || !inner.trusts(&node.node_id, &cert_fingerprint)
+        || inner.peer_online(&peer.node_id)
+    {
+        return;
+    }
+    if node.addr.trim().is_empty() || node.addr == "0.0.0.0" || node.addr == "::" {
+        node.addr = peer.addr.clone();
+    }
+    if node.control_port == 0 {
+        node.control_port = peer.control_port;
+    }
+    node.status = PeerStatus::Online;
+    node.is_local = false;
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let conn_id = Uuid::new_v4().to_string();
+    inner.upsert_peer_conn(
+        node,
+        tx,
+        conn_id.clone(),
+        cert_fingerprint,
+        peer.addr.clone(),
+    );
+    let write_handle = tokio::spawn(peer_write_loop(writer, rx));
+    push_handle(&inner, write_handle);
+    let read_inner = inner.clone();
+    let read_id = peer.node_id.clone();
+    let read_handle = tokio::spawn(async move {
+        peer_read_loop(read_inner, reader, read_id, conn_id).await;
+    });
+    push_handle(&inner, read_handle);
+    tracing::info!(peer = %peer.node_id, addr = %peer.addr, "auto-connected trusted peer");
+}
+
+fn spawn_reconnect_loop(inner: Arc<RuntimeInner>) {
+    let mut shutdown = inner.shutdown_tx.subscribe();
+    let inner_for_task = inner.clone();
+    let handle = tokio::spawn(async move {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { return; }
+            }
+            _ = tokio::time::sleep(StdDuration::from_millis(400)) => {}
+        }
+        let mut interval = tokio::time::interval(StdDuration::from_secs(4));
+        let mut tick: u64 = 0;
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() { break; }
+                }
+                _ = interval.tick() => {
+                    let lightweight = inner_for_task.lightweight_mode.load(Ordering::Relaxed);
+                    let run_now = !lightweight || tick % 2 == 0;
+                    let even_cycle = tick % 2 == 0;
+                    tick = tick.wrapping_add(1);
+                    if !run_now {
+                        continue;
+                    }
+                    let candidates: Vec<TrustedPeer> = {
+                        let peers = inner_for_task
+                            .peers
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        inner_for_task
+                            .config
+                            .trusted_peers()
+                            .into_iter()
+                            .filter(|tp| {
+                                !inner_for_task.is_isolated(&tp.node_id)
+                                    && peers
+                                        .get(&tp.node_id)
+                                        .map(|p| p.tx.is_none())
+                                        .unwrap_or(true)
+                                    && (!even_cycle || inner_for_task.node_id < tp.node_id)
+                            })
+                            .collect()
+                    };
+                    for peer in candidates {
+                        let inner_dial = inner_for_task.clone();
+                        tokio::spawn(async move {
+                            dial_trusted_peer(inner_dial, peer).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+    push_handle(&inner, handle);
 }
 
 fn spawn_control_listener(inner: Arc<RuntimeInner>, listener: TcpListener) {
@@ -2316,6 +2507,7 @@ fn spawn_discovery_loop(
                     match event {
                         DiscoveryEvent::Found(peer) => {
                             tracing::info!(peer = %peer.node_id, name = %peer.name, addr = %peer.addr, "discovered peer");
+                            let trusted_match = inner_for_task.config.trusted_peer(&peer.node_id);
                             let mut discovered = inner_for_task
                                 .discovered
                                 .lock()
@@ -2324,11 +2516,42 @@ fn spawn_discovery_loop(
                                 .iter_mut()
                                 .find(|existing| existing.node_id == peer.node_id)
                             {
-                                *existing = peer;
+                                *existing = peer.clone();
                             } else {
-                                discovered.push(peer);
+                                discovered.push(peer.clone());
                             }
                             drop(discovered);
+
+                            if let Some(mut tp) = trusted_match {
+                                let changed = tp.addr != peer.addr
+                                    || tp.control_port != peer.control_port
+                                    || tp.input_port != peer.input_port;
+                                if changed {
+                                    tp.addr = peer.addr.clone();
+                                    tp.control_port = peer.control_port;
+                                    tp.input_port = peer.input_port;
+                                    let _ = inner_for_task.config.upsert_peer(tp.clone());
+                                    if let Some(entry) = inner_for_task
+                                        .peers
+                                        .lock()
+                                        .unwrap_or_else(|poison| poison.into_inner())
+                                        .get_mut(&peer.node_id)
+                                    {
+                                        entry.addr = peer.addr.clone();
+                                        entry.info.addr = peer.addr.clone();
+                                        entry.info.control_port = peer.control_port;
+                                        entry.info.input_port = peer.input_port;
+                                    }
+                                }
+                                if !inner_for_task.peer_online(&peer.node_id)
+                                    && !inner_for_task.is_isolated(&peer.node_id)
+                                {
+                                    let inner_dial = inner_for_task.clone();
+                                    tokio::spawn(async move {
+                                        dial_trusted_peer(inner_dial, tp).await;
+                                    });
+                                }
+                            }
                             inner_for_task.emit_state();
                         }
                         DiscoveryEvent::Lost(node_id) => {
@@ -2693,6 +2916,101 @@ mod tests {
         let decoded: MeshWireMessage = serde_json::from_slice(&payload).expect("deserialize");
         assert_eq!(decoded, message);
         assert!(payload.len() < MAX_FRAME_BYTES);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trusted_peer_auto_reconnects_after_drop() {
+        let dir_a = std::env::temp_dir().join(format!("meshdesk-reconn-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("meshdesk-reconn-b-{}", Uuid::new_v4()));
+
+        let a = MeshRuntime::start(MeshStartOptions {
+            node_name: Some("reconn-a".into()),
+            data_dir: Some(dir_a.clone()),
+            control_port: Some(0),
+            input_port: Some(0),
+            bind_addr: Some("127.0.0.1".into()),
+            advertise_addr: Some("127.0.0.1".into()),
+            disable_clipboard: true,
+            disable_mdns: true,
+            ..Default::default()
+        })
+        .await
+        .expect("start a");
+
+        let b = MeshRuntime::start(MeshStartOptions {
+            node_name: Some("reconn-b".into()),
+            data_dir: Some(dir_b.clone()),
+            control_port: Some(0),
+            input_port: Some(0),
+            bind_addr: Some("127.0.0.1".into()),
+            advertise_addr: Some("127.0.0.1".into()),
+            disable_clipboard: true,
+            disable_mdns: true,
+            ..Default::default()
+        })
+        .await
+        .expect("start b");
+
+        let pairing = b.start_pairing();
+        a.join_peer("127.0.0.1".into(), b.control_port(), pairing.code)
+            .await
+            .expect("pair");
+        let b_id = b.local_node_id();
+        let b_port = b.control_port();
+
+        // Shut down B, wait for A to mark B offline, then restart B on its same dir & port.
+        b.shutdown();
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            let online = a
+                .state_snapshot()
+                .nodes
+                .iter()
+                .find(|n| n.node_id == b_id)
+                .map(|n| n.status == PeerStatus::Online)
+                .unwrap_or(false);
+            if !online {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(80)).await;
+        }
+
+        let b2 = MeshRuntime::start(MeshStartOptions {
+            node_name: Some("reconn-b".into()),
+            data_dir: Some(dir_b.clone()),
+            control_port: Some(b_port),
+            input_port: Some(0),
+            bind_addr: Some("127.0.0.1".into()),
+            advertise_addr: Some("127.0.0.1".into()),
+            disable_clipboard: true,
+            disable_mdns: true,
+            ..Default::default()
+        })
+        .await
+        .expect("restart b");
+
+        // Trigger/wait for reconnect loop to restore online status without re-pairing.
+        let mut reconnected = false;
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if a.state_snapshot()
+                .nodes
+                .iter()
+                .find(|n| n.node_id == b_id)
+                .map(|n| n.status == PeerStatus::Online)
+                .unwrap_or(false)
+            {
+                reconnected = true;
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(120)).await;
+        }
+        assert!(reconnected, "A did not auto-reconnect to restarted trusted peer B");
+
+        a.shutdown();
+        b2.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }
 

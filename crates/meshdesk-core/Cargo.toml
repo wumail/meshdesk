@@ -32,3 +32,6 @@ sysinfo = "0.33"
 directories = "5"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

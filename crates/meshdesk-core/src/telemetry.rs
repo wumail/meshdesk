@@ -3,9 +3,10 @@
 use chrono::Utc;
 use meshdesk_proto::{GpuStats, HostTelemetry, NodeId};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use sysinfo::{
-    get_current_pid, CpuRefreshKind, Disks, MemoryRefreshKind, ProcessesToUpdate, RefreshKind,
-    System,
+    get_current_pid, CpuRefreshKind, Disks, MemoryRefreshKind, ProcessRefreshKind,
+    ProcessesToUpdate, RefreshKind, System,
 };
 
 use crate::audit::PlatformAuditState;
@@ -147,16 +148,53 @@ pub fn detect_gpus() -> Vec<GpuStats> {
     gpus
 }
 
-/// Resident memory usage (MiB) of the current MeshDesk process without scanning all OS processes.
+/// Physical memory footprint (MiB) of the current MeshDesk process.
+///
+/// On macOS this reads `rusage_info_v4::ri_phys_footprint`, matching Activity
+/// Monitor instead of raw RSS (which double-counts shared OS frameworks).
 pub fn current_process_rss_mb() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                (&mut info as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 && info.ri_phys_footprint > 0 {
+            return info.ri_phys_footprint as f64 / (1024.0 * 1024.0);
+        }
+    }
+
+    static SYS: OnceLock<Mutex<System>> = OnceLock::new();
     let Ok(pid) = get_current_pid() else {
         return 0.0;
     };
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), false);
+    let mutex = SYS.get_or_init(|| Mutex::new(System::new()));
+    let mut sys = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
     sys.process(pid)
         .map(|process| process.memory() as f64 / (1024.0 * 1024.0))
         .unwrap_or(0.0)
+}
+
+/// Hint the OS allocator to return freed heap pages back to the kernel.
+pub fn release_process_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +211,7 @@ mod tests {
         assert!(telemetry.cpu_pct >= 0.0);
         let light = collector.collect_with_options(&"local".to_string(), PlatformAuditState::default(), false);
         assert_eq!(light.node_id, "local");
+        release_process_memory();
         assert!(current_process_rss_mb() > 0.0);
         let _ = detect_gpus();
     }

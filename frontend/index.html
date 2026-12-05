@@ -7,10 +7,12 @@
     <script>
       (function () {
         var p = new URLSearchParams(window.location.search);
-        if (p.get("mode") === "mini") {
+        var m = p.get("mode");
+        if (m === "mini" || m === "hud") {
           var el = document.documentElement;
           el.classList.remove("dark");
           el.classList.add("mini-mode");
+          if (m === "hud") el.classList.add("hud-mode");
           if (p.get("vibrancy") === "macos") el.classList.add("mini-vibrancy");
           var forced = p.get("theme");
           if (forced === "light" || forced === "dark") {

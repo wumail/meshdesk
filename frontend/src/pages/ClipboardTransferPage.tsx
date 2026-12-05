@@ -7,6 +7,7 @@ import {
   Copy,
   File as FileIcon,
   FileText,
+  FolderOpen,
   Hash,
   Image as ImageIcon,
   Loader2,
@@ -534,9 +535,24 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
               <Upload size={14} className="text-blue-400" />
               <span className="text-[12.5px] font-semibold text-slate-200">点对点文件直传</span>
             </span>
-            <span className="mono text-[11px] text-[#7d8696]">
-              {activeTransfers.length} 进行中 · 共 {snapshot.transfers.length} 条记录
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="mono text-[11px] text-[#7d8696]">
+                {activeTransfers.length} 进行中 · 共 {snapshot.transfers.length} 条记录
+              </span>
+              <button
+                type="button"
+                className="native-btn native-btn-xs"
+                title="打开默认文件接收目录"
+                onClick={() =>
+                  isTauri
+                    ? void api.revealPath().catch((err) => toast(`打开目录失败：${String(err)}`, "error"))
+                    : toast("预览模式：在桌面端将打开 Finder / 资源管理器接收目录", "info")
+                }
+              >
+                <FolderOpen size={11} />
+                <span>接收目录</span>
+              </button>
+            </div>
           </div>
 
           <div className="grid min-h-0 flex-1 grid-cols-[1.05fr_1fr]">
@@ -710,9 +726,26 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
                           </span>
                           <span className="shrink-0">
                             {transfer.status === "completed" ? (
-                              <span className="flex items-center gap-1 text-emerald-400/90">
-                                <ShieldCheck size={11} />
-                                {shortSha(transfer.sha256, 8)}
+                              <span className="flex items-center gap-1.5 text-emerald-400/90">
+                                <span className="flex items-center gap-1">
+                                  <ShieldCheck size={11} />
+                                  {shortSha(transfer.sha256, 8)}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-blue-300 transition hover:bg-blue-500/15"
+                                  title={transfer.saved_path ? `在访达 / 资源管理器中显示 ${transfer.saved_path}` : "打开接收目录"}
+                                  onClick={() =>
+                                    isTauri
+                                      ? void api
+                                          .revealPath(transfer.saved_path ?? undefined)
+                                          .catch((err) => toast(`打开位置失败：${String(err)}`, "error"))
+                                      : toast("预览模式：将打开文件所在位置", "info")
+                                  }
+                                >
+                                  <FolderOpen size={10} />
+                                  <span>打开位置</span>
+                                </button>
                               </span>
                             ) : (
                               transfer.status

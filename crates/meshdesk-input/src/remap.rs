@@ -888,6 +888,25 @@ pub fn is_panic_hotkey(key: LogicalKey, mods: ModifierMask) -> bool {
     key == LogicalKey::Escape && mods.ctrl && mods.alt && mods.shift
 }
 
+/// Global focus-slot switch hotkey: pure `Opt/Alt + 1..9`.
+pub fn hotkey_slot_from_key(key: LogicalKey, mods: ModifierMask) -> Option<u8> {
+    if !mods.alt || mods.ctrl || mods.meta || mods.shift {
+        return None;
+    }
+    match key {
+        LogicalKey::Key1 => Some(1),
+        LogicalKey::Key2 => Some(2),
+        LogicalKey::Key3 => Some(3),
+        LogicalKey::Key4 => Some(4),
+        LogicalKey::Key5 => Some(5),
+        LogicalKey::Key6 => Some(6),
+        LogicalKey::Key7 => Some(7),
+        LogicalKey::Key8 => Some(8),
+        LogicalKey::Key9 => Some(9),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

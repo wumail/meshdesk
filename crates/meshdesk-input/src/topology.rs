@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use meshdesk_proto::{
-    DisplayRect, EdgeSide, NodeId, NodeInfo, NodePlacement, OsKind, TopologyConfig,
+    DisplayRect, EdgeSide, NodeId, NodeInfo, NodePlacement, OsKind, PeerStatus, TopologyConfig,
 };
 
 /// Axis-aligned rectangle on the virtual canvas.
@@ -113,6 +113,7 @@ pub struct TopologyRouter {
     local_node_id: NodeId,
     cursor: (i32, i32),
     edge_entry: Option<EdgeEntry>,
+    corner_deadzone_px: i32,
 }
 
 impl TopologyRouter {
@@ -134,6 +135,7 @@ impl TopologyRouter {
             local_node_id,
             cursor: (0, 0),
             edge_entry: None,
+            corner_deadzone_px: 48,
         };
         router.ensure_layout();
         if let Some(bounds) = router.node_bounds(&router.focused_node_id.clone()) {
@@ -225,6 +227,23 @@ impl TopologyRouter {
         self.cursor
     }
 
+    pub fn corner_deadzone_px(&self) -> i32 {
+        self.corner_deadzone_px
+    }
+
+    pub fn set_corner_deadzone_px(&mut self, px: i32) {
+        self.corner_deadzone_px = px.clamp(0, 240);
+    }
+
+    pub fn local_placement_offset(&self) -> (i32, i32) {
+        self.config
+            .placements
+            .iter()
+            .find(|p| p.node_id == self.local_node_id)
+            .map(|p| (p.x, p.y))
+            .unwrap_or((0, 0))
+    }
+
     pub fn set_cursor(&mut self, x: i32, y: i32) {
         self.cursor = (x, y);
         self.edge_entry = None;
@@ -253,6 +272,15 @@ impl TopologyRouter {
                 .get((slot as usize).saturating_sub(1))
                 .map(|n| n.node_id.clone())
         })?;
+        let online = self
+            .nodes
+            .iter()
+            .find(|n| n.node_id == node_id)
+            .map(|n| n.status == PeerStatus::Online)
+            .unwrap_or(false);
+        if !online {
+            return None;
+        }
         if self.focus_node(&node_id) {
             Some(node_id)
         } else {
@@ -394,6 +422,82 @@ impl TopologyRouter {
         StepResult::unchanged(&current_id, self.cursor)
     }
 
+    /// Evaluate a local OS pointer sample near the local display boundaries and
+    /// cross into an adjacent online remote node when the user pushes across an
+    /// outer edge (outside the corner dead-zone).
+    pub fn handle_local_cursor(
+        &mut self,
+        local_x: i32,
+        local_y: i32,
+        dx: i32,
+        dy: i32,
+    ) -> StepResult {
+        if !self.is_local_focused() || (dx == 0 && dy == 0) {
+            return StepResult::unchanged(&self.focused_node_id, self.cursor);
+        }
+        let current_id = self.focused_node_id.clone();
+        let Some(current) = self.node_bounds(&current_id) else {
+            return StepResult::unchanged(&current_id, self.cursor);
+        };
+        let (ox, oy) = self.local_placement_offset();
+        let cx = local_x.saturating_add(ox);
+        let cy = local_y.saturating_add(oy);
+        self.cursor = (cx, cy);
+
+        // If we just returned through an edge, clear the latch once the cursor moves inside.
+        if let Some(entry) = self.edge_entry.clone() {
+            let hyst = self.config.edge_hysteresis_px.max(0);
+            let pushed_back = match entry.edge {
+                EdgeSide::Left => cx <= current.x + 2 && dx < 0,
+                EdgeSide::Right => cx >= current.right() - 3 && dx > 0,
+                EdgeSide::Top => cy <= current.y + 2 && dy < 0,
+                EdgeSide::Bottom => cy >= current.bottom() - 3 && dy > 0,
+            };
+            if pushed_back {
+                let delta = match entry.edge {
+                    EdgeSide::Left | EdgeSide::Right => dx.abs(),
+                    EdgeSide::Top | EdgeSide::Bottom => dy.abs(),
+                };
+                if entry.reverse_accum.saturating_add(delta) <= hyst {
+                    self.edge_entry = Some(EdgeEntry {
+                        reverse_accum: entry.reverse_accum.saturating_add(delta),
+                        ..entry
+                    });
+                    return StepResult::unchanged(&current_id, self.cursor);
+                }
+            }
+            self.edge_entry = None;
+        }
+
+        let hyst = self.config.edge_hysteresis_px.max(0);
+        let at_left = cx <= current.x + 4 && dx < 0;
+        let at_right = cx >= current.right() - 5 && dx > 0;
+        let at_top = cy <= current.y + 4 && dy < 0;
+        let at_bottom = cy >= current.bottom() - 5 && dy > 0;
+
+        if at_left || at_right {
+            let probe_x = if at_left {
+                current.x - 1
+            } else {
+                current.right()
+            };
+            if let Some(res) = self.try_cross_horizontal(&current_id, &current, probe_x, cy, hyst) {
+                return res;
+            }
+        }
+        if at_top || at_bottom {
+            let probe_y = if at_top {
+                current.y - 1
+            } else {
+                current.bottom()
+            };
+            if let Some(res) = self.try_cross_vertical(&current_id, &current, cx, probe_y, hyst) {
+                return res;
+            }
+        }
+        StepResult::unchanged(&current_id, self.cursor)
+    }
+
     fn try_cross_horizontal(
         &mut self,
         current_id: &str,
@@ -402,6 +506,10 @@ impl TopologyRouter {
         ny: i32,
         hyst: i32,
     ) -> Option<StepResult> {
+        let dz = self.corner_deadzone_px.min(current.height / 4);
+        if dz > 0 && (ny < current.y + dz || ny >= current.bottom() - dz) {
+            return None;
+        }
         let (search_edge, entry_edge) = if nx >= current.right() {
             // Moving right: find the node to our right, and enter through its
             // left edge.
@@ -425,6 +533,10 @@ impl TopologyRouter {
         ny: i32,
         hyst: i32,
     ) -> Option<StepResult> {
+        let dz = self.corner_deadzone_px.min(current.width / 4);
+        if dz > 0 && (nx < current.x + dz || nx >= current.right() - dz) {
+            return None;
+        }
         let (search_edge, entry_edge) = if ny >= current.bottom() {
             // Moving down: find the node below, enter through its top edge.
             (EdgeSide::Bottom, EdgeSide::Top)
@@ -485,7 +597,7 @@ impl TopologyRouter {
         let from = self.node_bounds(from_id)?;
         let mut best: Option<(usize, i32, i32)> = None;
         for (idx, node) in self.nodes.iter().enumerate() {
-            if node.node_id == from_id {
+            if node.node_id == from_id || node.status != PeerStatus::Online {
                 continue;
             }
             let Some(bounds) = self.node_bounds(&node.node_id) else {
@@ -833,5 +945,56 @@ mod tests {
         assert_eq!(router.focused_node_id(), "local");
         let step = router.step_cursor(10, 10);
         assert!(!step.changed);
+    }
+
+    #[test]
+    fn corner_deadzone_blocks_corner_but_allows_center_crossing() {
+        let mut router = three_node_router();
+        let mac = router.node_bounds("mac").unwrap();
+        // Top corner within 48px deadzone is blocked.
+        router.set_cursor(mac.right() - 1, mac.y + 8);
+        let corner_step = router.step_cursor(20, 0);
+        assert!(!corner_step.changed);
+        assert_eq!(router.focused_node_id(), "mac");
+
+        // Center crosses cleanly.
+        router.set_cursor(mac.right() - 1, mac.center().1);
+        let center_step = router.step_cursor(20, 0);
+        assert!(center_step.changed);
+        assert_eq!(center_step.focused_node_id, "win");
+    }
+
+    #[test]
+    fn offline_neighbor_does_not_trap_cursor() {
+        let mut router = three_node_router();
+        let mut updated = router.nodes().to_vec();
+        updated[1].status = PeerStatus::Offline;
+        router.set_nodes(updated.clone());
+        let mac = router.node_bounds("mac").unwrap();
+        router.set_cursor(mac.right() - 1, mac.center().1);
+        // Offline middle node ("win") is skipped and focus jumps directly to online "linux".
+        let step = router.step_cursor(30, 0);
+        assert!(step.changed);
+        assert_eq!(step.focused_node_id, "linux");
+        assert_eq!(router.focus_by_slot(2), None);
+
+        // When every neighbor is offline, focus stays on local "mac".
+        assert!(router.focus_node("mac"));
+        updated[2].status = PeerStatus::Offline;
+        router.set_nodes(updated);
+        router.set_cursor(mac.right() - 1, mac.center().1);
+        let blocked = router.step_cursor(30, 0);
+        assert!(!blocked.changed);
+        assert_eq!(router.focused_node_id(), "mac");
+    }
+
+    #[test]
+    fn local_cursor_at_edge_crosses_into_remote_neighbor() {
+        let mut router = three_node_router();
+        let mac = router.node_bounds("mac").unwrap();
+        let step = router.handle_local_cursor(mac.width - 1, mac.center().1, 10, 0);
+        assert!(step.changed);
+        assert_eq!(step.focused_node_id, "win");
+        assert_eq!(step.crossed_edge, Some(EdgeSide::Left));
     }
 }

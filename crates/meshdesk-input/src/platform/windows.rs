@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -53,7 +53,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::keymap::{logical_to_win, win_translate, WinKeyCode};
 use crate::platform::{now_millis, CapturedInput, InputCapture, InputInjector};
-use crate::remap::is_panic_hotkey;
+use crate::remap::{hotkey_slot_from_key, is_panic_hotkey};
 
 const INJECT_MARKER: usize = 0x4D45_5348; // "MESH"
 const LLKHF_INJECTED_BIT: u32 = LLKHF_INJECTED;
@@ -186,10 +186,12 @@ struct WindowsCaptureState {
     callback: Mutex<Option<Box<dyn FnMut(CapturedInput) + Send>>>,
     remote: AtomicBool,
     running: AtomicBool,
+    slot_mask: AtomicU16,
     thread_id: AtomicU32,
     keyboard_hook: AtomicUsize,
     mouse_hook: AtomicUsize,
     last_mouse: Mutex<POINT>,
+    last_local_mouse: Mutex<Option<POINT>>,
     anchor: Mutex<POINT>,
     restore_pos: Mutex<Option<POINT>>,
     app_cache: Mutex<Option<(Option<String>, Instant)>>,
@@ -201,10 +203,12 @@ impl WindowsCaptureState {
             callback: Mutex::new(None),
             remote: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            slot_mask: AtomicU16::new(0),
             thread_id: AtomicU32::new(0),
             keyboard_hook: AtomicUsize::new(0),
             mouse_hook: AtomicUsize::new(0),
             last_mouse: Mutex::new(POINT { x: 0, y: 0 }),
+            last_local_mouse: Mutex::new(None),
             anchor: Mutex::new(POINT { x: 0, y: 0 }),
             restore_pos: Mutex::new(None),
             app_cache: Mutex::new(None),
@@ -221,7 +225,15 @@ impl WindowsCaptureState {
             event,
             foreground_app: app,
             timestamp_ms: now_millis(),
+            local_cursor: None,
         };
+        if let Some(cb) = self.callback.lock().as_mut() {
+            cb(input);
+        }
+    }
+
+    fn emit_local_move(&self, x: i32, y: i32, dx: i32, dy: i32) {
+        let input = CapturedInput::local_move(x, y, dx, dy);
         if let Some(cb) = self.callback.lock().as_mut() {
             cb(input);
         }
@@ -360,6 +372,18 @@ impl InputCapture for WindowsInputCapture {
                     SetCursorPos(point.x, point.y);
                 }
             }
+        }
+    }
+
+    fn set_hotkey_slot_mask(&self, mask: u16) {
+        self.state.slot_mask.store(mask, Ordering::Relaxed);
+    }
+
+    fn set_local_cursor_pos(&self, x: i32, y: i32) {
+        *self.state.restore_pos.lock() = None;
+        *self.state.last_local_mouse.lock() = Some(POINT { x, y });
+        unsafe {
+            SetCursorPos(x, y);
         }
     }
 
@@ -518,6 +542,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 state.emit(InputEvent::LeaveFocus, false);
                 return 1;
             }
+            if let Some(slot) = hotkey_slot_from_key(key, mods) {
+                if (state.slot_mask.load(Ordering::Relaxed) & (1u16 << slot)) != 0 {
+                    state.emit(InputEvent::Key { key, down: true, mods }, false);
+                    return 1;
+                }
+            }
         }
     }
 
@@ -543,15 +573,54 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
     let state = unsafe { &*state_ptr };
-    if !state.remote.load(Ordering::SeqCst) {
-        return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
-    }
     let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
     if ms.flags & LLMHF_INJECTED != 0 || ms.dwExtraInfo == INJECT_MARKER {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
 
     let message = wparam as u32;
+    if !state.remote.load(Ordering::SeqCst) {
+        if message == WM_MOUSEMOVE {
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let prev = {
+                let mut last = state.last_local_mouse.lock();
+                let prev = *last;
+                *last = Some(ms.pt);
+                prev
+            };
+            if vw > 0 && vh > 0 {
+                let near_left = ms.pt.x <= vx + 4;
+                let near_right = ms.pt.x >= vx + vw - 5;
+                let near_top = ms.pt.y <= vy + 4;
+                let near_bottom = ms.pt.y >= vy + vh - 5;
+                if near_left || near_right || near_top || near_bottom {
+                    let mut dx = prev.map(|p| ms.pt.x - p.x).unwrap_or(0);
+                    let mut dy = prev.map(|p| ms.pt.y - p.y).unwrap_or(0);
+                    if dx == 0 && near_left {
+                        dx = -2;
+                    } else if dx == 0 && near_right {
+                        dx = 2;
+                    }
+                    if dy == 0 && near_top {
+                        dy = -2;
+                    } else if dy == 0 && near_bottom {
+                        dy = 2;
+                    }
+                    if dx != 0 || dy != 0 {
+                        state.emit_local_move(ms.pt.x, ms.pt.y, dx, dy);
+                    }
+                }
+            }
+        }
+        return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
+    }
     match message {
         WM_MOUSEMOVE => {
             let anchor = *state.anchor.lock();

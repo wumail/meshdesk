@@ -21,7 +21,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 const HISTORY_LIMIT: usize = 50;
-const MAX_IMAGE_HISTORY: usize = 6;
+const MAX_IMAGE_HISTORY: usize = 4;
+const MAX_IMAGE_HISTORY_LIGHTWEIGHT: usize = 1;
 const MAX_PNG_BASE64_BYTES: usize = 12 * 1024 * 1024;
 const SEEN_LIMIT: usize = 512;
 
@@ -64,6 +65,7 @@ struct ClipInner {
     seen: HashSet<String>,
     last_hash: Option<String>,
     suppress: u8,
+    lightweight: bool,
 }
 
 impl ClipInner {
@@ -75,7 +77,12 @@ impl ClipInner {
         }
         self.seen.insert(item.id.clone());
         self.history.push_back(item);
-        self.enforce_image_cap(MAX_IMAGE_HISTORY);
+        let cap = if self.lightweight {
+            MAX_IMAGE_HISTORY_LIGHTWEIGHT
+        } else {
+            MAX_IMAGE_HISTORY
+        };
+        self.enforce_image_cap(cap);
         while self.history.len() > HISTORY_LIMIT {
             if let Some(removed) = self.history.pop_front() {
                 self.seen.remove(&removed.id);
@@ -150,6 +157,7 @@ impl ClipboardManager {
             seen: HashSet::new(),
             last_hash: None,
             suppress: 0,
+            lightweight: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -260,11 +268,23 @@ impl ClipboardManager {
         self.lock().lamport
     }
 
+    /// Update lightweight mode state; when enabled, trim cached PNG buffers immediately.
+    pub fn set_lightweight_mode(&self, enabled: bool) {
+        let mut inner = self.lock();
+        inner.lightweight = enabled;
+        if enabled {
+            inner.enforce_image_cap(MAX_IMAGE_HISTORY_LIGHTWEIGHT);
+            inner.history.shrink_to_fit();
+            inner.seen.shrink_to_fit();
+        }
+    }
+
     /// Release heavyweight cached PNG buffers while keeping recent text history intact.
     pub fn trim_for_lightweight(&self) {
         let mut inner = self.lock();
-        inner.enforce_image_cap(2);
+        inner.enforce_image_cap(MAX_IMAGE_HISTORY_LIGHTWEIGHT);
         inner.history.shrink_to_fit();
+        inner.seen.shrink_to_fit();
     }
 
     pub fn shutdown(&self) {
@@ -534,7 +554,7 @@ mod tests {
             .iter()
             .filter(|i| matches!(i.content, ClipboardContent::ImagePng { .. }))
             .count();
-        assert_eq!(img_count, 2);
+        assert_eq!(img_count, 1);
         assert!(items.iter().any(|i| matches!(&i.content, ClipboardContent::Text { text } if text == "keep-me")));
         manager.shutdown();
     }

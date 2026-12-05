@@ -132,6 +132,10 @@ impl KvmController {
         self.capture.is_running()
     }
 
+    pub fn set_corner_deadzone_px(&mut self, px: i32) {
+        self.router.set_corner_deadzone_px(px);
+    }
+
     pub fn set_matrix_config(&mut self, matrix: RemapMatrixConfig) {
         self.remap.set_config(matrix);
         self.refresh_scroll_invert();
@@ -194,6 +198,20 @@ impl KvmController {
     /// remote node (empty when local focus is active).
     pub fn handle_captured(&mut self, input: CapturedInput) -> Vec<InputEvent> {
         self.outbound.clear();
+        if let (Some((lx, ly)), InputEvent::MouseMoveRel { dx, dy }) =
+            (input.local_cursor, &input.event)
+        {
+            if self.kvm_enabled && self.router.is_local_focused() {
+                let step = self.router.handle_local_cursor(lx, ly, *dx, *dy);
+                if step.changed {
+                    self.refresh_focus_runtime();
+                    if let (Some(edge), Some(norm_pos)) = (step.crossed_edge, step.norm_pos) {
+                        self.outbound.push(InputEvent::EnterEdge { edge, norm_pos });
+                    }
+                }
+            }
+            return std::mem::take(&mut self.outbound);
+        }
         let app = input.foreground_app.clone();
         match input.event.clone() {
             InputEvent::Key { key, down, mods } => {
@@ -273,6 +291,10 @@ impl KvmController {
                 if was_remote {
                     self.outbound.push(InputEvent::LeaveFocus);
                 }
+                if let Some((cx, cy)) = step.target_pixel {
+                    let (ox, oy) = self.router.local_placement_offset();
+                    self.capture.set_local_cursor_pos(cx - ox, cy - oy);
+                }
             } else if let (Some(edge), Some(norm_pos)) = (step.crossed_edge, step.norm_pos) {
                 self.outbound.push(InputEvent::EnterEdge { edge, norm_pos });
             }
@@ -347,6 +369,18 @@ impl KvmController {
             self.append_panic_release(true);
             return;
         }
+        if down && self.kvm_enabled {
+            if let Some(slot) = crate::remap::hotkey_slot_from_key(key, mods) {
+                let was_remote = self.is_remote_focused();
+                let old_id = self.router.focused_node_id().to_string();
+                if let Some(target_id) = self.focus_by_slot(slot) {
+                    if target_id != old_id && self.router.is_local_focused() && was_remote {
+                        self.outbound.push(InputEvent::LeaveFocus);
+                    }
+                    return;
+                }
+            }
+        }
         if !self.is_remote_focused() {
             return;
         }
@@ -406,11 +440,39 @@ impl KvmController {
     fn refresh_focus_runtime(&mut self) {
         let remote = self.is_remote_focused();
         self.capture.set_capture_remote(remote);
+        self.refresh_hotkey_mask(remote);
         if remote {
             self.refresh_scroll_invert();
         } else {
             self.scroll_invert = false;
         }
+    }
+
+    fn refresh_hotkey_mask(&self, remote: bool) {
+        if !self.kvm_enabled {
+            self.capture.set_hotkey_slot_mask(0);
+            return;
+        }
+        let mut mask: u16 = 0;
+        let nodes = self.router.nodes();
+        let slots = &self.router.config().hotkey_slots;
+        for slot in 1..=9u8 {
+            let target_id = slots
+                .get(&slot)
+                .map(String::as_str)
+                .or_else(|| nodes.get((slot as usize) - 1).map(|n| n.node_id.as_str()));
+            if let Some(id) = target_id {
+                let online = nodes
+                    .iter()
+                    .find(|n| n.node_id == id)
+                    .map(|n| n.status == meshdesk_proto::PeerStatus::Online)
+                    .unwrap_or(false);
+                if online && (remote || id != self.router.local_node_id()) {
+                    mask |= 1u16 << slot;
+                }
+            }
+        }
+        self.capture.set_hotkey_slot_mask(mask);
     }
 
     fn refresh_scroll_invert(&mut self) {
@@ -705,5 +767,49 @@ mod tests {
         assert!(c.poll().is_empty());
         c.stop();
         assert!(!c.is_started());
+    }
+
+    #[test]
+    fn controller_local_edge_crossing_activates_remote_capture() {
+        let mut c = controller();
+        assert!(c.router().is_local_focused());
+        assert!(!c.is_remote_capture_active());
+        let mac = c.router().node_bounds("mac").unwrap();
+        let out = c.handle_captured(CapturedInput::local_move(mac.width - 1, mac.center().1, 12, 0));
+        assert!(c.is_remote_capture_active());
+        assert_eq!(c.router().focused_node_id(), "win");
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, InputEvent::EnterEdge { .. })));
+    }
+
+    #[test]
+    fn controller_global_slot_hotkey_switches_from_local_and_remote() {
+        let mut c = controller();
+        let alt_mods = ModifierMask {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            meta: false,
+        };
+        // Opt+2 from local jumps straight to win without blocking other local keys.
+        let out = c.handle_captured(CapturedInput::new(InputEvent::Key {
+            key: LogicalKey::Key2,
+            down: true,
+            mods: alt_mods,
+        }));
+        assert!(out.is_empty());
+        assert_eq!(c.router().focused_node_id(), "win");
+        assert!(c.is_remote_capture_active());
+
+        // Opt+1 from remote returns to local mac and emits LeaveFocus + release.
+        let out = c.handle_captured(CapturedInput::new(InputEvent::Key {
+            key: LogicalKey::Key1,
+            down: true,
+            mods: alt_mods,
+        }));
+        assert_eq!(c.router().focused_node_id(), "mac");
+        assert!(!c.is_remote_capture_active());
+        assert!(out.iter().any(|e| matches!(e, InputEvent::LeaveFocus)));
     }
 }

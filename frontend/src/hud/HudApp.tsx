@@ -82,7 +82,9 @@ export default function HudApp() {
           <span className="mini-ink-muted mono text-[10px]">已暂停</span>
         ) : hud.isLocal ? (
           <span className="mini-tag rounded px-1.5 py-0.5 text-[10px] leading-none">本机</span>
-        ) : null}
+        ) : (
+          <span className="mini-ink-muted mono text-[9.5px]">Esc×3 回本机</span>
+        )}
         {hud.slot ? <span className="native-kbd native-kbd-sm">⌥{hud.slot}</span> : null}
       </div>
     </div>

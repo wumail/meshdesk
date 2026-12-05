@@ -23,7 +23,7 @@ use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;
-use meshdesk_proto::{DisplayRect, InputEvent, LogicalKey, ModifierMask, MouseButton};
+use meshdesk_proto::{DisplayRect, EdgeSide, InputEvent, LogicalKey, ModifierMask, MouseButton};
 use parking_lot::Mutex;
 
 use crate::keymap::{
@@ -34,6 +34,7 @@ use crate::platform::{now_millis, CapturedInput, InputCapture, InputInjector};
 use crate::remap::{hotkey_slot_from_key, is_panic_hotkey};
 
 type CGEventRef = *mut c_void;
+type CGEventSourceRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;
 type CFMachPortRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
@@ -99,6 +100,7 @@ const kCGHeadInsertEventTap: u32 = 0;
 const kCGEventTapOptionDefault: u32 = 0;
 
 // CGEventField values.
+const kCGMouseEventClickState: u32 = 1;
 const kCGMouseEventButtonNumber: u32 = 3;
 const kCGMouseEventDeltaX: u32 = 4;
 const kCGMouseEventDeltaY: u32 = 5;
@@ -109,7 +111,8 @@ const kCGScrollWheelEventPointDeltaAxis1: u32 = 96;
 const kCGScrollWheelEventPointDeltaAxis2: u32 = 97;
 const kCGEventSourceUserData: u32 = 42;
 
-const kCGScrollEventUnitPixel: u32 = 0;
+const kCGScrollEventUnitLine: u32 = 1;
+const kCGEventSourceStateHIDSystemState: i32 = 1;
 const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 const kCFNumberSInt64Type: c_int = 4;
 const kCGWindowListOptionOnScreenOnly: u32 = 1;
@@ -140,6 +143,9 @@ extern "C" {
     fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreate(source: *mut c_void) -> CGEventRef;
+    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
+    fn CGEventSetType(event: CGEventRef, event_type: u32);
     fn CGEventCreateKeyboardEvent(
         source: *mut c_void,
         virtual_key: u16,
@@ -388,9 +394,9 @@ struct CaptureState {
     slot_mask: AtomicU16,
     run_loop: AtomicUsize,
     tap: AtomicUsize,
-    anchor: Mutex<CGPoint>,
     last_location: Mutex<CGPoint>,
     modifier_down: Mutex<BTreeMap<u16, bool>>,
+    esc_taps: Mutex<Vec<Instant>>,
     app_cache: Mutex<Option<(Option<String>, Instant)>>,
     bounds_cache: Mutex<Option<(CGRect, Instant)>>,
 }
@@ -405,9 +411,9 @@ impl CaptureState {
             slot_mask: AtomicU16::new(0),
             run_loop: AtomicUsize::new(0),
             tap: AtomicUsize::new(0),
-            anchor: Mutex::new(CGPoint::default()),
             last_location: Mutex::new(CGPoint::default()),
             modifier_down: Mutex::new(BTreeMap::new()),
+            esc_taps: Mutex::new(Vec::with_capacity(4)),
             app_cache: Mutex::new(None),
             bounds_cache: Mutex::new(None),
         }
@@ -463,14 +469,17 @@ impl CaptureState {
         app
     }
 
-    fn warp_to_anchor(&self) {
-        let anchor = *self.anchor.lock();
-        self.warping.store(true, Ordering::SeqCst);
-        unsafe {
-            CGWarpMouseCursorPosition(anchor);
+    fn record_esc_tap(&self) -> bool {
+        let now = Instant::now();
+        let mut taps = self.esc_taps.lock();
+        taps.retain(|t| now.duration_since(*t) <= Duration::from_millis(700));
+        taps.push(now);
+        if taps.len() >= 3 {
+            taps.clear();
+            true
+        } else {
+            false
         }
-        *self.last_location.lock() = anchor;
-        self.warping.store(false, Ordering::SeqCst);
     }
 }
 
@@ -550,19 +559,16 @@ impl InputCapture for MacInputCapture {
     }
 
     fn set_capture_remote(&self, active: bool) {
-        self.state.remote.store(active, Ordering::SeqCst);
+        let prev = self.state.remote.swap(active, Ordering::SeqCst);
+        if prev == active {
+            return;
+        }
+        self.state.modifier_down.lock().clear();
+        self.state.esc_taps.lock().clear();
         if active {
-            let center = {
-                let bounds = virtual_bounds();
-                CGPoint {
-                    x: bounds.origin.x + bounds.size.width / 2.0,
-                    y: bounds.origin.y + bounds.size.height / 2.0,
-                }
-            };
-            *self.state.anchor.lock() = center;
-            *self.state.last_location.lock() = center;
             unsafe {
-                CGWarpMouseCursorPosition(center);
+                // Keep cursor parked cleanly without snapping to screen center;
+                // disconnecting cursor association delivers pure HID deltas.
                 CGAssociateMouseAndMouseCursorPosition(0);
             }
         } else {
@@ -584,6 +590,7 @@ impl InputCapture for MacInputCapture {
         self.state.warping.store(true, Ordering::SeqCst);
         unsafe {
             CGWarpMouseCursorPosition(pt);
+            CGAssociateMouseAndMouseCursorPosition(1);
         }
         *self.state.last_location.lock() = pt;
         self.state.warping.store(false, Ordering::SeqCst);
@@ -788,38 +795,41 @@ unsafe extern "C" fn event_tap_callback(
         | kCGEventLeftMouseDragged
         | kCGEventRightMouseDragged
         | kCGEventOtherMouseDragged => {
-            let mut dx = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventDeltaX) } as i32;
-            let mut dy = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventDeltaY) } as i32;
-            if dx == 0 && dy == 0 {
-                let loc = unsafe { CGEventGetLocation(event) };
-                let last = *state.last_location.lock();
-                dx = (loc.x - last.x).round() as i32;
-                dy = (loc.y - last.y).round() as i32;
-            }
-            state.warp_to_anchor();
+            let dx = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventDeltaX) } as i32;
+            let dy = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventDeltaY) } as i32;
             if dx != 0 || dy != 0 {
                 state.emit(InputEvent::MouseMoveRel { dx, dy }, false);
             }
             ptr::null_mut()
         }
         kCGEventScrollWheel => {
-            let point_dy =
-                unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1) }
-                    as i32;
-            let point_dx =
-                unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2) }
-                    as i32;
-            let dy = if point_dy != 0 {
-                point_dy
+            let axis_dy =
+                unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) } as i32;
+            let axis_dx =
+                unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2) } as i32;
+            let dy = if axis_dy != 0 {
+                axis_dy.clamp(-12, 12)
             } else {
-                (unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) })
-                    as i32
+                let pt = unsafe {
+                    CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1)
+                } as i32;
+                if pt == 0 {
+                    0
+                } else {
+                    (pt / 10).clamp(-6, 6)
+                }
             };
-            let dx = if point_dx != 0 {
-                point_dx
+            let dx = if axis_dx != 0 {
+                axis_dx.clamp(-12, 12)
             } else {
-                (unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2) })
-                    as i32
+                let pt = unsafe {
+                    CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2)
+                } as i32;
+                if pt == 0 {
+                    0
+                } else {
+                    (pt / 10).clamp(-6, 6)
+                }
             };
             if dx != 0 || dy != 0 {
                 state.emit(InputEvent::MouseScroll { dx, dy }, false);
@@ -851,6 +861,14 @@ unsafe extern "C" fn event_tap_callback(
         kCGEventKeyDown | kCGEventKeyUp => match logical {
             Some(key) => {
                 let down = event_type == kCGEventKeyDown;
+                if down && key == LogicalKey::Escape && mods.is_empty() && state.record_esc_tap() {
+                    state.remote.store(false, Ordering::SeqCst);
+                    unsafe {
+                        CGAssociateMouseAndMouseCursorPosition(1);
+                    }
+                    state.emit(InputEvent::LeaveFocus, false);
+                    return ptr::null_mut();
+                }
                 state.emit(InputEvent::Key { key, down, mods }, true);
                 ptr::null_mut()
             }
@@ -860,7 +878,16 @@ unsafe extern "C" fn event_tap_callback(
             Some(key) => {
                 let mut map = state.modifier_down.lock();
                 let was_down = map.get(&keycode).copied().unwrap_or(false);
-                let down = !was_down;
+                let down = match mac_modifier_flag(key) {
+                    Some(flag) => {
+                        if (flags & flag) == 0 {
+                            false
+                        } else {
+                            !was_down
+                        }
+                    }
+                    None => !was_down,
+                };
                 map.insert(keycode, down);
                 drop(map);
                 state.emit(InputEvent::Key { key, down, mods }, true);
@@ -877,19 +904,78 @@ unsafe extern "C" fn event_tap_callback(
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
+struct ClickTracker {
+    last_button: Option<MouseButton>,
+    last_point: CGPoint,
+    last_at: Option<Instant>,
+    count: i64,
+}
+
+impl ClickTracker {
+    fn next_click_state(&mut self, button: MouseButton, point: CGPoint, down: bool) -> i64 {
+        let now = Instant::now();
+        if down {
+            let same_button = self.last_button == Some(button);
+            let within_time = self
+                .last_at
+                .map(|t| now.duration_since(t) <= Duration::from_millis(500))
+                .unwrap_or(false);
+            let within_dist =
+                (point.x - self.last_point.x).abs() <= 6.0 && (point.y - self.last_point.y).abs() <= 6.0;
+            if same_button && within_time && within_dist {
+                self.count = (self.count % 3) + 1;
+            } else {
+                self.count = 1;
+            }
+            self.last_button = Some(button);
+            self.last_point = point;
+            self.last_at = Some(now);
+        }
+        self.count.max(1)
+    }
+}
+
+#[derive(Default)]
 struct InjectorState {
     held: Mutex<BTreeMap<LogicalKey, ModifierMask>>,
+    held_mods: Mutex<ModifierMask>,
+    held_buttons: Mutex<u8>,
+    last_cursor: Mutex<Option<(CGPoint, Instant)>>,
+    click_tracker: Mutex<ClickTracker>,
 }
 
 pub struct MacInputInjector {
     state: InjectorState,
+    event_source: usize,
+}
+
+impl Drop for MacInputInjector {
+    fn drop(&mut self) {
+        if self.event_source != 0 {
+            unsafe {
+                CFRelease(self.event_source as CFTypeRef);
+            }
+        }
+    }
 }
 
 impl MacInputInjector {
     pub fn new() -> Result<Self> {
+        let source = unsafe {
+            let src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+            }
+            src as usize
+        };
         Ok(Self {
             state: InjectorState::default(),
+            event_source: source,
         })
+    }
+
+    fn source(&self) -> *mut c_void {
+        self.event_source as *mut c_void
     }
 
     fn current_location() -> CGPoint {
@@ -904,6 +990,40 @@ impl MacInputInjector {
         }
     }
 
+    fn next_move_point(&self, dx: i32, dy: i32) -> CGPoint {
+        let base = {
+            let guard = self.state.last_cursor.lock();
+            match *guard {
+                Some((pt, at)) if at.elapsed() < Duration::from_millis(180) => pt,
+                _ => Self::current_location(),
+            }
+        };
+        Self::clamp_point(
+            CGPoint {
+                x: base.x + dx as f64,
+                y: base.y + dy as f64,
+            },
+            virtual_bounds(),
+        )
+    }
+
+    fn active_cursor_point(&self) -> CGPoint {
+        let guard = self.state.last_cursor.lock();
+        match *guard {
+            Some((pt, at)) if at.elapsed() < Duration::from_millis(250) => pt,
+            _ => Self::current_location(),
+        }
+    }
+
+    fn clamp_point(point: CGPoint, bounds: CGRect) -> CGPoint {
+        let max_x = bounds.origin.x + (bounds.size.width - 1.0).max(0.0);
+        let max_y = bounds.origin.y + (bounds.size.height - 1.0).max(0.0);
+        CGPoint {
+            x: point.x.clamp(bounds.origin.x, max_x),
+            y: point.y.clamp(bounds.origin.y, max_y),
+        }
+    }
+
     fn post(event: CGEventRef) {
         if event.is_null() {
             return;
@@ -915,16 +1035,42 @@ impl MacInputInjector {
         }
     }
 
-    fn post_mouse_move(point: CGPoint, dx: i32, dy: i32) {
+    fn warp_and_post_move(&self, point: CGPoint, dx: i32, dy: i32) {
+        let buttons = *self.state.held_buttons.lock();
+        let (event_type, button_number) = if buttons & (1 << 0) != 0 {
+            (kCGEventLeftMouseDragged, 0)
+        } else if buttons & (1 << 1) != 0 {
+            (kCGEventRightMouseDragged, 1)
+        } else if buttons & (1 << 2) != 0 {
+            (kCGEventOtherMouseDragged, 2)
+        } else if buttons & (1 << 3) != 0 {
+            (kCGEventOtherMouseDragged, 3)
+        } else if buttons & (1 << 4) != 0 {
+            (kCGEventOtherMouseDragged, 4)
+        } else {
+            (kCGEventMouseMoved, 0)
+        };
+        *self.state.last_cursor.lock() = Some((point, Instant::now()));
         unsafe {
-            let event = CGEventCreateMouseEvent(ptr::null_mut(), kCGEventMouseMoved, point, 0);
+            CGWarpMouseCursorPosition(point);
+            CGAssociateMouseAndMouseCursorPosition(1);
+            let event = CGEventCreateMouseEvent(self.source(), event_type, point, button_number);
             if event.is_null() {
                 return;
             }
             let _ = CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, dx as i64);
             let _ = CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, dy as i64);
-            CGWarpMouseCursorPosition(point);
             Self::post(event);
+        }
+    }
+
+    fn update_held_mods(mods: &mut ModifierMask, key: LogicalKey, down: bool) {
+        match key {
+            LogicalKey::LeftCtrl | LogicalKey::RightCtrl => mods.ctrl = down,
+            LogicalKey::LeftAlt | LogicalKey::RightAlt => mods.alt = down,
+            LogicalKey::LeftShift | LogicalKey::RightShift => mods.shift = down,
+            LogicalKey::LeftMeta | LogicalKey::RightMeta => mods.meta = down,
+            _ => {}
         }
     }
 
@@ -938,53 +1084,114 @@ impl MacInputInjector {
             // injectable macOS equivalent.
             return;
         }
-        let mut flags = modifiers_to_mac_flags(mods);
-        if let Some(flag) = mac_modifier_flag(key) {
+        let is_modifier_key = mac_modifier_flag(key).is_some();
+        let effective_mods = if is_modifier_key {
+            let mut m = self.state.held_mods.lock();
+            Self::update_held_mods(&mut m, key, down);
+            let snapshot = *m;
             if down {
-                flags |= flag;
+                ModifierMask {
+                    ctrl: snapshot.ctrl || mods.ctrl,
+                    alt: snapshot.alt || mods.alt,
+                    shift: snapshot.shift || mods.shift,
+                    meta: snapshot.meta || mods.meta,
+                }
             } else {
-                flags &= !flag;
+                snapshot
             }
-        }
+        } else {
+            mods
+        };
+        let flags = modifiers_to_mac_flags(effective_mods);
         unsafe {
-            let event = CGEventCreateKeyboardEvent(ptr::null_mut(), keycode, down as Boolean);
+            let event = CGEventCreateKeyboardEvent(self.source(), keycode, down as Boolean);
             if event.is_null() {
                 return;
+            }
+            if is_modifier_key {
+                CGEventSetType(event, kCGEventFlagsChanged);
             }
             CGEventSetFlags(event, flags);
             Self::post(event);
         }
         let mut held = self.state.held.lock();
         if down {
-            held.insert(key, mods);
+            held.insert(key, effective_mods);
         } else {
             held.remove(&key);
         }
     }
 
-    fn inject_button(button: MouseButton, down: bool) {
-        let (event_type, button_number) = match (button, down) {
-            (MouseButton::Left, true) => (kCGEventLeftMouseDown, 0),
-            (MouseButton::Left, false) => (kCGEventLeftMouseUp, 0),
-            (MouseButton::Right, true) => (kCGEventRightMouseDown, 1),
-            (MouseButton::Right, false) => (kCGEventRightMouseUp, 1),
-            (MouseButton::Middle, true) => (kCGEventOtherMouseDown, 2),
-            (MouseButton::Middle, false) => (kCGEventOtherMouseUp, 2),
-            (MouseButton::Back, true) => (kCGEventOtherMouseDown, 3),
-            (MouseButton::Back, false) => (kCGEventOtherMouseUp, 3),
-            (MouseButton::Forward, true) => (kCGEventOtherMouseDown, 4),
-            (MouseButton::Forward, false) => (kCGEventOtherMouseUp, 4),
+    fn inject_button(&self, button: MouseButton, down: bool) {
+        let (event_type, button_number, bit) = match (button, down) {
+            (MouseButton::Left, true) => (kCGEventLeftMouseDown, 0u32, 0u8),
+            (MouseButton::Left, false) => (kCGEventLeftMouseUp, 0, 0),
+            (MouseButton::Right, true) => (kCGEventRightMouseDown, 1, 1),
+            (MouseButton::Right, false) => (kCGEventRightMouseUp, 1, 1),
+            (MouseButton::Middle, true) => (kCGEventOtherMouseDown, 2, 2),
+            (MouseButton::Middle, false) => (kCGEventOtherMouseUp, 2, 2),
+            (MouseButton::Back, true) => (kCGEventOtherMouseDown, 3, 3),
+            (MouseButton::Back, false) => (kCGEventOtherMouseUp, 3, 3),
+            (MouseButton::Forward, true) => (kCGEventOtherMouseDown, 4, 4),
+            (MouseButton::Forward, false) => (kCGEventOtherMouseUp, 4, 4),
         };
+        {
+            let mut buttons = self.state.held_buttons.lock();
+            if down {
+                *buttons |= 1 << bit;
+            } else {
+                *buttons &= !(1 << bit);
+            }
+        }
+        let loc = self.active_cursor_point();
+        let click_state = self
+            .state
+            .click_tracker
+            .lock()
+            .next_click_state(button, loc, down);
         unsafe {
-            let loc = Self::current_location();
-            let event = CGEventCreateMouseEvent(ptr::null_mut(), event_type, loc, button_number);
+            let event = CGEventCreateMouseEvent(self.source(), event_type, loc, button_number);
             if event.is_null() {
                 return;
             }
             let _ =
                 CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, button_number as i64);
+            let _ = CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_state);
             Self::post(event);
         }
+    }
+
+    fn release_all_inputs(&self) {
+        let held: Vec<(LogicalKey, ModifierMask)> = {
+            let mut h = self.state.held.lock();
+            let keys = h.iter().map(|(k, m)| (*k, *m)).collect();
+            h.clear();
+            keys
+        };
+        *self.state.held_mods.lock() = ModifierMask::EMPTY;
+        for (key, mods) in held.into_iter().rev() {
+            let mut cleared = mods;
+            Self::update_held_mods(&mut cleared, key, false);
+            self.inject_key(key, false, cleared);
+        }
+        let buttons = {
+            let mut b = self.state.held_buttons.lock();
+            let prev = *b;
+            *b = 0;
+            prev
+        };
+        for (bit, btn) in [
+            (0u8, MouseButton::Left),
+            (1, MouseButton::Right),
+            (2, MouseButton::Middle),
+            (3, MouseButton::Back),
+            (4, MouseButton::Forward),
+        ] {
+            if buttons & (1 << bit) != 0 {
+                self.inject_button(btn, false);
+            }
+        }
+        *self.state.last_cursor.lock() = None;
     }
 }
 
@@ -992,50 +1199,67 @@ impl InputInjector for MacInputInjector {
     fn inject(&self, event: &InputEvent) -> Result<()> {
         match event {
             InputEvent::MouseMoveRel { dx, dy } => {
-                let loc = Self::current_location();
-                let point = CGPoint {
-                    x: loc.x + *dx as f64,
-                    y: loc.y + *dy as f64,
-                };
-                Self::post_mouse_move(point, *dx, *dy);
+                let point = self.next_move_point(*dx, *dy);
+                self.warp_and_post_move(point, *dx, *dy);
             }
             InputEvent::MouseMoveAbs { nx, ny } => {
                 let bounds = virtual_bounds();
-                let point = CGPoint {
-                    x: bounds.origin.x + ((*nx).clamp(0.0, 1.0) as f64 * (bounds.size.width - 1.0)),
-                    y: bounds.origin.y
-                        + ((*ny).clamp(0.0, 1.0) as f64 * (bounds.size.height - 1.0)),
-                };
-                Self::post_mouse_move(point, 0, 0);
+                let point = Self::clamp_point(
+                    CGPoint {
+                        x: bounds.origin.x
+                            + ((*nx).clamp(0.0, 1.0) as f64 * (bounds.size.width - 1.0)),
+                        y: bounds.origin.y
+                            + ((*ny).clamp(0.0, 1.0) as f64 * (bounds.size.height - 1.0)),
+                    },
+                    bounds,
+                );
+                self.warp_and_post_move(point, 0, 0);
             }
             InputEvent::MouseButton { button, down } => {
-                Self::inject_button(*button, *down);
+                self.inject_button(*button, *down);
             }
             InputEvent::MouseScroll { dx, dy } => unsafe {
+                let sy = (*dy * 3).clamp(-36, 36);
+                let sx = (*dx * 3).clamp(-36, 36);
                 let event = CGEventCreateScrollWheelEvent(
-                    ptr::null_mut(),
-                    kCGScrollEventUnitPixel,
+                    self.source(),
+                    kCGScrollEventUnitLine,
                     2,
-                    *dy as c_int,
-                    *dx as c_int,
+                    sy as c_int,
+                    sx as c_int,
                 );
                 Self::post(event);
             },
             InputEvent::Key { key, down, mods } => {
                 self.inject_key(*key, *down, *mods);
             }
-            InputEvent::ReleaseAll => {
-                let held: Vec<(LogicalKey, ModifierMask)> = {
-                    let mut h = self.state.held.lock();
-                    let keys = h.iter().map(|(k, m)| (*k, *m)).collect();
-                    h.clear();
-                    keys
+            InputEvent::EnterEdge { edge, norm_pos } => {
+                let bounds = virtual_bounds();
+                let norm = (*norm_pos).clamp(0.0, 1.0) as f64;
+                let inset: f64 = 12.0;
+                let point = match edge {
+                    EdgeSide::Left => CGPoint {
+                        x: bounds.origin.x + inset.min((bounds.size.width - 1.0).max(0.0) / 2.0),
+                        y: bounds.origin.y + norm * (bounds.size.height - 1.0).max(0.0),
+                    },
+                    EdgeSide::Right => CGPoint {
+                        x: bounds.origin.x + (bounds.size.width - 1.0 - inset).max(0.0),
+                        y: bounds.origin.y + norm * (bounds.size.height - 1.0).max(0.0),
+                    },
+                    EdgeSide::Top => CGPoint {
+                        x: bounds.origin.x + norm * (bounds.size.width - 1.0).max(0.0),
+                        y: bounds.origin.y + inset.min((bounds.size.height - 1.0).max(0.0) / 2.0),
+                    },
+                    EdgeSide::Bottom => CGPoint {
+                        x: bounds.origin.x + norm * (bounds.size.width - 1.0).max(0.0),
+                        y: bounds.origin.y + (bounds.size.height - 1.0 - inset).max(0.0),
+                    },
                 };
-                for (key, mods) in held.into_iter().rev() {
-                    self.inject_key(key, false, mods);
-                }
+                self.warp_and_post_move(Self::clamp_point(point, bounds), 0, 0);
             }
-            InputEvent::EnterEdge { .. } | InputEvent::LeaveFocus => {}
+            InputEvent::ReleaseAll | InputEvent::LeaveFocus => {
+                self.release_all_inputs();
+            }
         }
         Ok(())
     }

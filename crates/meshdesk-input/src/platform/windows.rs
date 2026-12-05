@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use meshdesk_proto::{DisplayRect, InputEvent, LogicalKey, ModifierMask, MouseButton};
+use meshdesk_proto::{DisplayRect, EdgeSide, InputEvent, LogicalKey, ModifierMask, MouseButton};
 use parking_lot::Mutex;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -266,14 +266,15 @@ struct WindowsCaptureState {
     callback: Mutex<Option<Box<dyn FnMut(CapturedInput) + Send>>>,
     remote: AtomicBool,
     running: AtomicBool,
+    warping: AtomicBool,
     slot_mask: AtomicU16,
     thread_id: AtomicU32,
     keyboard_hook: AtomicUsize,
     mouse_hook: AtomicUsize,
-    last_mouse: Mutex<POINT>,
     last_local_mouse: Mutex<Option<POINT>>,
     anchor: Mutex<POINT>,
     restore_pos: Mutex<Option<POINT>>,
+    esc_taps: Mutex<Vec<Instant>>,
     app_cache: Mutex<Option<(Option<String>, Instant)>>,
 }
 
@@ -283,15 +284,29 @@ impl WindowsCaptureState {
             callback: Mutex::new(None),
             remote: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            warping: AtomicBool::new(false),
             slot_mask: AtomicU16::new(0),
             thread_id: AtomicU32::new(0),
             keyboard_hook: AtomicUsize::new(0),
             mouse_hook: AtomicUsize::new(0),
-            last_mouse: Mutex::new(POINT { x: 0, y: 0 }),
             last_local_mouse: Mutex::new(None),
             anchor: Mutex::new(POINT { x: 0, y: 0 }),
             restore_pos: Mutex::new(None),
+            esc_taps: Mutex::new(Vec::with_capacity(4)),
             app_cache: Mutex::new(None),
+        }
+    }
+
+    fn record_esc_tap(&self) -> bool {
+        let now = Instant::now();
+        let mut taps = self.esc_taps.lock();
+        taps.retain(|t| now.duration_since(*t) <= Duration::from_millis(700));
+        taps.push(now);
+        if taps.len() >= 3 {
+            taps.clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -429,6 +444,11 @@ impl InputCapture for WindowsInputCapture {
     }
 
     fn set_capture_remote(&self, active: bool) {
+        let prev = self.state.remote.swap(active, Ordering::SeqCst);
+        if prev == active {
+            return;
+        }
+        self.state.esc_taps.lock().clear();
         if active {
             let current = {
                 let mut point = POINT { x: 0, y: 0 };
@@ -440,18 +460,17 @@ impl InputCapture for WindowsInputCapture {
             let center = virtual_screen_center();
             *self.state.restore_pos.lock() = Some(current);
             *self.state.anchor.lock() = center;
-            *self.state.last_mouse.lock() = center;
-            self.state.remote.store(true, Ordering::SeqCst);
+            self.state.warping.store(true, Ordering::SeqCst);
             unsafe {
                 SetCursorPos(center.x, center.y);
             }
-        } else {
-            self.state.remote.store(false, Ordering::SeqCst);
-            if let Some(point) = self.state.restore_pos.lock().take() {
-                unsafe {
-                    SetCursorPos(point.x, point.y);
-                }
+            self.state.warping.store(false, Ordering::SeqCst);
+        } else if let Some(point) = self.state.restore_pos.lock().take() {
+            self.state.warping.store(true, Ordering::SeqCst);
+            unsafe {
+                SetCursorPos(point.x, point.y);
             }
+            self.state.warping.store(false, Ordering::SeqCst);
         }
     }
 
@@ -462,9 +481,11 @@ impl InputCapture for WindowsInputCapture {
     fn set_local_cursor_pos(&self, x: i32, y: i32) {
         *self.state.restore_pos.lock() = None;
         *self.state.last_local_mouse.lock() = Some(POINT { x, y });
+        self.state.warping.store(true, Ordering::SeqCst);
         unsafe {
             SetCursorPos(x, y);
         }
+        self.state.warping.store(false, Ordering::SeqCst);
     }
 
     fn stop(&self) {
@@ -637,6 +658,22 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
     match key {
         Some(key) => {
+            if down
+                && key == LogicalKey::Escape
+                && mods.is_empty()
+                && state.record_esc_tap()
+            {
+                state.remote.store(false, Ordering::SeqCst);
+                if let Some(saved) = state.restore_pos.lock().take() {
+                    state.warping.store(true, Ordering::SeqCst);
+                    unsafe {
+                        SetCursorPos(saved.x, saved.y);
+                    }
+                    state.warping.store(false, Ordering::SeqCst);
+                }
+                state.emit(InputEvent::LeaveFocus, false);
+                return 1;
+            }
             state.emit(InputEvent::Key { key, down, mods }, true);
             1
         }
@@ -659,6 +696,13 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     }
 
     let message = wparam as u32;
+    if state.warping.load(Ordering::SeqCst) && message == WM_MOUSEMOVE {
+        return if state.remote.load(Ordering::SeqCst) {
+            1
+        } else {
+            unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+        };
+    }
     if !state.remote.load(Ordering::SeqCst) {
         if message == WM_MOUSEMOVE {
             let (vx, vy, vw, vh) = unsafe {
@@ -683,15 +727,19 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 if near_left || near_right || near_top || near_bottom {
                     let mut dx = prev.map(|p| ms.pt.x - p.x).unwrap_or(0);
                     let mut dy = prev.map(|p| ms.pt.y - p.y).unwrap_or(0);
-                    if dx == 0 && near_left {
-                        dx = -2;
-                    } else if dx == 0 && near_right {
-                        dx = 2;
+                    if dx == 0 && dy.abs() <= 2 {
+                        if ms.pt.x <= vx + 1 {
+                            dx = -2;
+                        } else if ms.pt.x >= vx + vw - 2 {
+                            dx = 2;
+                        }
                     }
-                    if dy == 0 && near_top {
-                        dy = -2;
-                    } else if dy == 0 && near_bottom {
-                        dy = 2;
+                    if dy == 0 && dx.abs() <= 2 {
+                        if ms.pt.y <= vy + 1 {
+                            dy = -2;
+                        } else if ms.pt.y >= vy + vh - 2 {
+                            dy = 2;
+                        }
                     }
                     if dx != 0 || dy != 0 {
                         state.emit_local_move(ms.pt.x, ms.pt.y, dx, dy);
@@ -703,15 +751,38 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     }
     match message {
         WM_MOUSEMOVE => {
-            let anchor = *state.anchor.lock();
-            let (dx, dy) = {
-                let mut last = state.last_mouse.lock();
-                let delta = (ms.pt.x - last.x, ms.pt.y - last.y);
-                *last = anchor;
-                delta
+            // Returning 1 from WH_MOUSE_LL already prevents OS cursor movement,
+            // so we read the true pointer position once and NEVER call SetCursorPos
+            // per event (avoiding the center-snap feedback loop).
+            let mut cur = POINT { x: 0, y: 0 };
+            let cur = if unsafe { GetCursorPos(&mut cur) } != 0 {
+                cur
+            } else {
+                *state.anchor.lock()
             };
-            unsafe {
-                SetCursorPos(anchor.x, anchor.y);
+            let dx = ms.pt.x - cur.x;
+            let dy = ms.pt.y - cur.y;
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            if vw > 32
+                && vh > 32
+                && (cur.x <= vx + 16
+                    || cur.x >= vx + vw - 17
+                    || cur.y <= vy + 16
+                    || cur.y >= vy + vh - 17)
+            {
+                let anchor = *state.anchor.lock();
+                state.warping.store(true, Ordering::SeqCst);
+                unsafe {
+                    SetCursorPos(anchor.x, anchor.y);
+                }
+                state.warping.store(false, Ordering::SeqCst);
             }
             if dx != 0 || dy != 0 {
                 state.emit(InputEvent::MouseMoveRel { dx, dy }, false);
@@ -768,6 +839,9 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 #[derive(Default)]
 struct InjectorState {
     held: Mutex<BTreeMap<LogicalKey, ModifierMask>>,
+    injected_mods: Mutex<ModifierMask>,
+    held_buttons: Mutex<u8>,
+    temp_mod_overrides: Mutex<BTreeMap<LogicalKey, Vec<(LogicalKey, bool)>>>,
 }
 
 pub struct WindowsInputInjector {
@@ -808,19 +882,36 @@ impl WindowsInputInjector {
         Self::send(input)
     }
 
+    fn send_abs_virtual_px(px: i32, py: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> Result<()> {
+        let denom_x = (vw - 1).max(1) as i64;
+        let denom_y = (vh - 1).max(1) as i64;
+        let ax = (((px - vx).clamp(0, vw - 1) as i64 * 65535) / denom_x) as i32;
+        let ay = (((py - vy).clamp(0, vh - 1) as i64 * 65535) / denom_y) as i32;
+        Self::send_mouse(
+            ax,
+            ay,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )
+    }
+
     fn send_key(code: WinKeyCode, down: bool) -> Result<()> {
         let mut flags = 0u32;
         if !down {
             flags |= KEYEVENTF_KEYUP;
         }
-        let (vk, scan) = if code.scan != 0 {
+        let is_win_key = code.vk == VK_LWIN || code.vk == VK_RWIN;
+        let (vk, scan) = if !is_win_key && code.scan != 0 {
             flags |= KEYEVENTF_SCANCODE;
             if code.extended {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
             (0, code.scan)
         } else {
-            (code.vk, 0)
+            if code.extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            (code.vk, code.scan)
         };
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
@@ -837,6 +928,30 @@ impl WindowsInputInjector {
         Self::send(input)
     }
 
+    fn is_modifier_key(key: LogicalKey) -> bool {
+        matches!(
+            key,
+            LogicalKey::LeftCtrl
+                | LogicalKey::RightCtrl
+                | LogicalKey::LeftAlt
+                | LogicalKey::RightAlt
+                | LogicalKey::LeftShift
+                | LogicalKey::RightShift
+                | LogicalKey::LeftMeta
+                | LogicalKey::RightMeta
+        )
+    }
+
+    fn update_modifier_mask(mask: &mut ModifierMask, key: LogicalKey, down: bool) {
+        match key {
+            LogicalKey::LeftCtrl | LogicalKey::RightCtrl => mask.ctrl = down,
+            LogicalKey::LeftAlt | LogicalKey::RightAlt => mask.alt = down,
+            LogicalKey::LeftShift | LogicalKey::RightShift => mask.shift = down,
+            LogicalKey::LeftMeta | LogicalKey::RightMeta => mask.meta = down,
+            _ => {}
+        }
+    }
+
     fn release_all_modifiers() -> Result<()> {
         for key in [
             LogicalKey::LeftCtrl,
@@ -849,6 +964,27 @@ impl WindowsInputInjector {
             LogicalKey::RightMeta,
         ] {
             Self::send_key(logical_to_win(key), false)?;
+        }
+        Ok(())
+    }
+
+    fn release_all_buttons(&self) -> Result<()> {
+        let buttons = {
+            let mut b = self.state.held_buttons.lock();
+            let prev = *b;
+            *b = 0;
+            prev
+        };
+        for (bit, flags, data) in [
+            (0u8, MOUSEEVENTF_LEFTUP, 0u32),
+            (1, MOUSEEVENTF_RIGHTUP, 0),
+            (2, MOUSEEVENTF_MIDDLEUP, 0),
+            (3, MOUSEEVENTF_XUP, (1u32) << 16),
+            (4, MOUSEEVENTF_XUP, (2u32) << 16),
+        ] {
+            if buttons & (1 << bit) != 0 {
+                Self::send_mouse(0, 0, data, flags)?;
+            }
         }
         Ok(())
     }
@@ -871,37 +1007,85 @@ impl InputInjector for WindowsInputInjector {
                 )?;
             }
             InputEvent::MouseButton { button, down } => {
-                let flags = match (button, down) {
-                    (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
-                    (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
-                    (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
-                    (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
-                    (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
-                    (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
-                    (MouseButton::Back, true) => MOUSEEVENTF_XDOWN,
-                    (MouseButton::Back, false) => MOUSEEVENTF_XUP,
-                    (MouseButton::Forward, true) => MOUSEEVENTF_XDOWN,
-                    (MouseButton::Forward, false) => MOUSEEVENTF_XUP,
+                let (flags, bit) = match (button, down) {
+                    (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0u8),
+                    (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+                    (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 1),
+                    (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 1),
+                    (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 2),
+                    (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 2),
+                    (MouseButton::Back, true) => (MOUSEEVENTF_XDOWN, 3),
+                    (MouseButton::Back, false) => (MOUSEEVENTF_XUP, 3),
+                    (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, 4),
+                    (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, 4),
                 };
                 let data = match button {
                     MouseButton::Back => (1u32) << 16,
                     MouseButton::Forward => (2u32) << 16,
                     _ => 0,
                 };
+                {
+                    let mut buttons = self.state.held_buttons.lock();
+                    if *down {
+                        *buttons |= 1 << bit;
+                    } else {
+                        *buttons &= !(1 << bit);
+                    }
+                }
                 Self::send_mouse(0, 0, data, flags)?;
             }
             InputEvent::MouseScroll { dx, dy } => {
                 if *dy != 0 {
-                    let data = (*dy * WHEEL_DELTA as i32) as u32;
+                    let notches = (*dy).clamp(-12, 12);
+                    let data = (notches * WHEEL_DELTA as i32) as u32;
                     Self::send_mouse(0, 0, data, MOUSEEVENTF_WHEEL)?;
                 }
                 if *dx != 0 {
-                    let data = (*dx * WHEEL_DELTA as i32) as u32;
+                    let notches = (*dx).clamp(-12, 12);
+                    let data = (notches * WHEEL_DELTA as i32) as u32;
                     Self::send_mouse(0, 0, data, MOUSEEVENTF_HWHEEL)?;
                 }
             }
             InputEvent::Key { key, down, mods } => {
-                Self::send_key(logical_to_win(*key), *down)?;
+                if Self::is_modifier_key(*key) {
+                    Self::send_key(logical_to_win(*key), *down)?;
+                    Self::update_modifier_mask(&mut self.state.injected_mods.lock(), *key, *down);
+                } else if *down {
+                    let mut current_mods = *self.state.injected_mods.lock();
+                    let mut steps: Vec<(LogicalKey, bool)> = Vec::new();
+                    let mut sync_role = |have: bool, want: bool, lkey: LogicalKey| {
+                        if have && !want {
+                            steps.push((lkey, false));
+                        } else if !have && want {
+                            steps.push((lkey, true));
+                        }
+                    };
+                    sync_role(current_mods.ctrl, mods.ctrl, LogicalKey::LeftCtrl);
+                    sync_role(current_mods.alt, mods.alt, LogicalKey::LeftAlt);
+                    sync_role(current_mods.shift, mods.shift, LogicalKey::LeftShift);
+                    sync_role(current_mods.meta, mods.meta, LogicalKey::LeftMeta);
+                    for (mkey, mdown) in &steps {
+                        Self::send_key(logical_to_win(*mkey), *mdown)?;
+                        Self::update_modifier_mask(&mut current_mods, *mkey, *mdown);
+                    }
+                    *self.state.injected_mods.lock() = current_mods;
+                    if !steps.is_empty() {
+                        let restore: Vec<(LogicalKey, bool)> =
+                            steps.into_iter().rev().map(|(k, d)| (k, !d)).collect();
+                        self.state.temp_mod_overrides.lock().insert(*key, restore);
+                    }
+                    Self::send_key(logical_to_win(*key), true)?;
+                } else {
+                    Self::send_key(logical_to_win(*key), false)?;
+                    if let Some(restore) = self.state.temp_mod_overrides.lock().remove(key) {
+                        let mut current_mods = *self.state.injected_mods.lock();
+                        for (mkey, mdown) in restore {
+                            Self::send_key(logical_to_win(mkey), mdown)?;
+                            Self::update_modifier_mask(&mut current_mods, mkey, mdown);
+                        }
+                        *self.state.injected_mods.lock() = current_mods;
+                    }
+                }
                 let mut held = self.state.held.lock();
                 if *down {
                     held.insert(*key, *mods);
@@ -909,19 +1093,52 @@ impl InputInjector for WindowsInputInjector {
                     held.remove(key);
                 }
             }
-            InputEvent::ReleaseAll => {
+            InputEvent::EnterEdge { edge, norm_pos } => {
+                let (vx, vy, vw, vh) = unsafe {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+                    )
+                };
+                let norm = (*norm_pos).clamp(0.0, 1.0);
+                let inset = 12;
+                let (px, py) = match edge {
+                    EdgeSide::Left => (
+                        vx + inset.min((vw - 1) / 2),
+                        vy + (norm * (vh - 1) as f32).round() as i32,
+                    ),
+                    EdgeSide::Right => (
+                        vx + (vw - 1 - inset).max(0),
+                        vy + (norm * (vh - 1) as f32).round() as i32,
+                    ),
+                    EdgeSide::Top => (
+                        vx + (norm * (vw - 1) as f32).round() as i32,
+                        vy + inset.min((vh - 1) / 2),
+                    ),
+                    EdgeSide::Bottom => (
+                        vx + (norm * (vw - 1) as f32).round() as i32,
+                        vy + (vh - 1 - inset).max(0),
+                    ),
+                };
+                Self::send_abs_virtual_px(px, py, vx, vy, vw, vh)?;
+            }
+            InputEvent::ReleaseAll | InputEvent::LeaveFocus => {
                 let held: Vec<LogicalKey> = {
                     let mut h = self.state.held.lock();
                     let keys = h.keys().copied().collect();
                     h.clear();
                     keys
                 };
+                self.state.temp_mod_overrides.lock().clear();
+                *self.state.injected_mods.lock() = ModifierMask::EMPTY;
                 for key in held.into_iter().rev() {
                     Self::send_key(logical_to_win(key), false)?;
                 }
                 Self::release_all_modifiers()?;
+                self.release_all_buttons()?;
             }
-            InputEvent::EnterEdge { .. } | InputEvent::LeaveFocus => {}
         }
         Ok(())
     }

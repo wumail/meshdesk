@@ -372,7 +372,7 @@ export function MiniControlCenter() {
           </div>
 
           <div className="mini-hero-divider mt-2.5 flex items-center justify-between gap-2 pt-2">
-            <span className="mini-ink-muted mono text-[10.5px]">快捷键 1-9 切焦点 · Esc 收起</span>
+            <span className="mini-ink-muted mono text-[10.5px]">1-9 切焦点 · 连按3次 Esc 回本机</span>
             <button
               type="button"
               className="native-btn native-btn-danger native-btn-xs"

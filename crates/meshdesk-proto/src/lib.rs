@@ -531,6 +531,12 @@ pub enum MeshWireMessage {
         statuses: Vec<CustomTaskStatus>,
         error: Option<String>,
     },
+    Input {
+        datagram: InputDatagram,
+    },
+    NodeInfoUpdate {
+        node: NodeInfo,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

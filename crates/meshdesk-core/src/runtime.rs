@@ -104,6 +104,7 @@ struct PeerConn {
     addr: String,
     fingerprint: String,
     tx: Option<mpsc::UnboundedSender<MeshWireMessage>>,
+    high_tx: Option<mpsc::UnboundedSender<MeshWireMessage>>,
     conn_id: Option<String>,
 }
 
@@ -120,7 +121,7 @@ struct RuntimeInner {
     node_id: NodeId,
     node_name: String,
     os: OsKind,
-    role: NodeRole,
+    role: Mutex<NodeRole>,
     advertise_addr: Mutex<String>,
     advertise_addr_pinned: bool,
     control_port: AtomicU16,
@@ -214,7 +215,7 @@ impl MeshRuntime {
         let node_id = config.node_id();
         let node_name = config.node_name();
         let os = crate::config::current_os();
-        let role = NodeRole::Headless;
+        let role = Mutex::new(NodeRole::Headless);
 
         let (event_tx, _) = broadcast::channel(2048);
         let (clipboard, clipboard_rx) = ClipboardManager::new(
@@ -262,6 +263,7 @@ impl MeshRuntime {
                     addr: peer.addr,
                     fingerprint: peer.cert_fingerprint,
                     tx: None,
+                    high_tx: None,
                     conn_id: None,
                 },
             );
@@ -323,7 +325,7 @@ impl MeshRuntime {
                 node_id: inner.node_id.clone(),
                 name: inner.node_name.clone(),
                 os: inner.os,
-                role: inner.role,
+                role: inner.local_role(),
                 addr: inner
                     .advertise_addr
                     .lock()
@@ -415,7 +417,7 @@ impl MeshRuntime {
                 node_id: self.inner.node_id.clone(),
                 name: self.inner.node_name.clone(),
                 os: self.inner.os,
-                role: self.inner.role,
+                role: self.inner.local_role(),
                 addr: next,
                 control_port: self.inner.control_port(),
                 input_port: self.inner.input_port(),
@@ -541,6 +543,9 @@ impl MeshRuntime {
         if peer_info.control_port == 0 {
             peer_info.control_port = control_port;
         }
+        if peer_info.input_port == 0 {
+            peer_info.input_port = DEFAULT_INPUT_PORT;
+        }
         peer_info.status = PeerStatus::Online;
         peer_info.is_local = false;
 
@@ -557,16 +562,18 @@ impl MeshRuntime {
         self.inner.config.upsert_peer(trusted)?;
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let (high_tx, high_rx) = mpsc::unbounded_channel();
         let conn_id = Uuid::new_v4().to_string();
         self.inner.upsert_peer_conn(
             peer_info.clone(),
             tx,
+            high_tx,
             conn_id.clone(),
             fingerprint,
             addr.clone(),
         );
         let inner_writer = self.inner.clone();
-        let handle = tokio::spawn(peer_write_loop(writer, rx));
+        let handle = tokio::spawn(peer_write_loop(writer, high_rx, rx));
         push_handle(&inner_writer, handle);
         let inner_reader = self.inner.clone();
         let peer_id = peer_info.node_id.clone();
@@ -648,8 +655,16 @@ impl MeshRuntime {
     }
 
     pub fn focus_node(&self, node_id: &str) -> Result<()> {
-        if node_id != self.inner.node_id && !self.inner.peer_exists(node_id) {
-            bail!("cannot focus unknown node {node_id}");
+        if node_id != self.inner.node_id {
+            if !self.inner.peer_exists(node_id) {
+                bail!("cannot focus unknown node {node_id}");
+            }
+            if self.inner.is_isolated(node_id) {
+                bail!("cannot focus isolated node {node_id}");
+            }
+            if !self.inner.peer_online(node_id) {
+                bail!("cannot focus offline node {node_id}");
+            }
         }
         *self
             .inner
@@ -1184,25 +1199,30 @@ impl MeshRuntime {
         if !self.inner.kvm_enabled.load(Ordering::Relaxed) {
             bail!("KVM input is disabled");
         }
-        let peer = self.inner.peer_conn(target_node)?;
+        self.inner.ensure_peer_online(target_node)?;
         let datagram = InputDatagram {
             seq: self.inner.next_seq(),
             source_node: self.inner.node_id.clone(),
             target_node: target_node.to_string(),
             event,
         };
-        let bytes = encode_input_datagram(&datagram)?;
-        let ip: IpAddr = peer
-            .addr
-            .parse()
-            .with_context(|| format!("invalid input address for {target_node}"))?;
-        let address = SocketAddr::new(ip, peer.info.input_port);
+        // Send over the pinned mTLS TCP_NODELAY priority lane so Windows Firewall
+        // or virtual NICs cannot black-hole KVM input while control status shows Online.
         self.inner
-            .udp
-            .send_to(&bytes, address)
-            .await
-            .context("send input datagram")?;
-        Ok(())
+            .send_priority_to(target_node, MeshWireMessage::Input { datagram })
+            .context("send input datagram over priority TLS lane")
+    }
+
+    pub fn set_local_role(&self, role: NodeRole) {
+        *self
+            .inner
+            .role
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = role;
+        let info = self.inner.local_node_info();
+        self.inner
+            .broadcast(MeshWireMessage::NodeInfoUpdate { node: info });
+        self.inner.emit_state();
     }
 
     pub fn update_local_displays(
@@ -1221,6 +1241,9 @@ impl MeshRuntime {
             .local_flags
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = (is_elevated, has_accessibility);
+        let info = self.inner.local_node_info();
+        self.inner
+            .broadcast(MeshWireMessage::NodeInfoUpdate { node: info });
         self.inner.emit_state();
     }
 
@@ -1318,6 +1341,13 @@ impl RuntimeInner {
         self.emit(MeshRuntimeEvent::State(snapshot));
     }
 
+    fn local_role(&self) -> NodeRole {
+        *self
+            .role
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     fn local_node_info(&self) -> NodeInfo {
         let (is_elevated, has_accessibility) = *self
             .local_flags
@@ -1327,7 +1357,7 @@ impl RuntimeInner {
             node_id: self.node_id.clone(),
             name: self.node_name.clone(),
             os: self.os,
-            role: self.role,
+            role: self.local_role(),
             addr: self
                 .advertise_addr
                 .lock()
@@ -1443,7 +1473,7 @@ impl RuntimeInner {
             .is_some()
     }
 
-    fn peer_conn(&self, node_id: &str) -> Result<PeerInfo> {
+    fn ensure_peer_online(&self, node_id: &str) -> Result<()> {
         let peers = self
             .peers
             .lock()
@@ -1454,10 +1484,7 @@ impl RuntimeInner {
         if peer.tx.is_none() {
             bail!("peer {node_id} is offline");
         }
-        Ok(PeerInfo {
-            addr: peer.addr.clone(),
-            info: peer.info.clone(),
-        })
+        Ok(())
     }
 
     fn is_isolated(&self, node_id: &str) -> bool {
@@ -1501,6 +1528,24 @@ impl RuntimeInner {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .remove(node_id);
         }
+        let reset_focus = {
+            let mut focused = self
+                .focused
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if isolated && *focused == node_id {
+                *focused = self.node_id.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if reset_focus {
+            self.emit(MeshRuntimeEvent::Focus {
+                focused_node_id: self.node_id.clone(),
+                kvm_enabled: self.kvm_enabled.load(Ordering::Relaxed),
+            });
+        }
         self.emit_state();
         Ok(())
     }
@@ -1516,6 +1561,24 @@ impl RuntimeInner {
                 .ok_or_else(|| anyhow!("peer {node_id} is not known"))?;
             peer.tx
                 .clone()
+                .ok_or_else(|| anyhow!("peer {node_id} is offline"))?
+        };
+        tx.send(message)
+            .map_err(|_| anyhow!("peer {node_id} disconnected"))
+    }
+
+    fn send_priority_to(&self, node_id: &str, message: MeshWireMessage) -> Result<()> {
+        let tx = {
+            let peers = self
+                .peers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let peer = peers
+                .get(node_id)
+                .ok_or_else(|| anyhow!("peer {node_id} is not known"))?;
+            peer.high_tx
+                .clone()
+                .or_else(|| peer.tx.clone())
                 .ok_or_else(|| anyhow!("peer {node_id} is offline"))?
         };
         tx.send(message)
@@ -1539,10 +1602,12 @@ impl RuntimeInner {
         sent
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upsert_peer_conn(
         &self,
         mut info: NodeInfo,
         tx: mpsc::UnboundedSender<MeshWireMessage>,
+        high_tx: mpsc::UnboundedSender<MeshWireMessage>,
         conn_id: String,
         fingerprint: String,
         addr: String,
@@ -1561,12 +1626,14 @@ impl RuntimeInner {
                     addr: addr.clone(),
                     fingerprint: fingerprint.clone(),
                     tx: None,
+                    high_tx: None,
                     conn_id: None,
                 });
             entry.info = info;
             entry.addr = addr;
             entry.fingerprint = fingerprint;
             entry.tx = Some(tx);
+            entry.high_tx = Some(high_tx);
             entry.conn_id = Some(conn_id);
         }
         self.emit_state();
@@ -1581,6 +1648,7 @@ impl RuntimeInner {
             if let Some(peer) = peers.get_mut(node_id) {
                 if peer.conn_id.as_deref() == Some(conn_id) {
                     peer.tx = None;
+                    peer.high_tx = None;
                     peer.conn_id = None;
                     peer.info.status = if self.is_isolated(node_id) {
                         PeerStatus::Isolated
@@ -1596,6 +1664,24 @@ impl RuntimeInner {
             }
         };
         if changed {
+            let reset_focus = {
+                let mut focused = self
+                    .focused
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if *focused == node_id {
+                    *focused = self.node_id.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if reset_focus {
+                self.emit(MeshRuntimeEvent::Focus {
+                    focused_node_id: self.node_id.clone(),
+                    kvm_enabled: self.kvm_enabled.load(Ordering::Relaxed),
+                });
+            }
             self.emit_state();
         }
     }
@@ -1635,9 +1721,15 @@ impl RuntimeInner {
             let datagram = InputDatagram {
                 seq: self.next_seq(),
                 source_node: self.node_id.clone(),
-                target_node: node_id,
+                target_node: node_id.clone(),
                 event: InputEvent::ReleaseAll,
             };
+            let _ = self.send_priority_to(
+                &node_id,
+                MeshWireMessage::Input {
+                    datagram: datagram.clone(),
+                },
+            );
             if let Ok(bytes) = encode_input_datagram(&datagram) {
                 if let Ok(ip) = addr.parse::<IpAddr>() {
                     let address = SocketAddr::new(ip, input_port);
@@ -1765,11 +1857,6 @@ impl Drop for RuntimeInner {
             manager.shutdown();
         }
     }
-}
-
-struct PeerInfo {
-    addr: String,
-    info: NodeInfo,
 }
 
 fn push_handle(inner: &Arc<RuntimeInner>, handle: JoinHandle<()>) {
@@ -1950,9 +2037,33 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<MeshW
 
 async fn peer_write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
-    mut receiver: mpsc::UnboundedReceiver<MeshWireMessage>,
+    mut high_rx: mpsc::UnboundedReceiver<MeshWireMessage>,
+    mut normal_rx: mpsc::UnboundedReceiver<MeshWireMessage>,
 ) {
-    while let Some(message) = receiver.recv().await {
+    let mut high_open = true;
+    let mut normal_open = true;
+    while high_open || normal_open {
+        let message = tokio::select! {
+            biased;
+            res = high_rx.recv(), if high_open => {
+                match res {
+                    Some(msg) => msg,
+                    None => {
+                        high_open = false;
+                        continue;
+                    }
+                }
+            }
+            res = normal_rx.recv(), if normal_open => {
+                match res {
+                    Some(msg) => msg,
+                    None => {
+                        normal_open = false;
+                        continue;
+                    }
+                }
+            }
+        };
         if let Err(error) = write_frame(&mut writer, &message).await {
             tracing::debug!("peer write loop ended: {error}");
             break;
@@ -2083,19 +2194,24 @@ async fn dial_trusted_peer(inner: Arc<RuntimeInner>, peer: TrustedPeer) {
     if node.control_port == 0 {
         node.control_port = peer.control_port;
     }
+    if node.input_port == 0 {
+        node.input_port = peer.input_port.max(DEFAULT_INPUT_PORT);
+    }
     node.status = PeerStatus::Online;
     node.is_local = false;
 
     let (tx, rx) = mpsc::unbounded_channel();
+    let (high_tx, high_rx) = mpsc::unbounded_channel();
     let conn_id = Uuid::new_v4().to_string();
     inner.upsert_peer_conn(
         node,
         tx,
+        high_tx,
         conn_id.clone(),
         cert_fingerprint,
         peer.addr.clone(),
     );
-    let write_handle = tokio::spawn(peer_write_loop(writer, rx));
+    let write_handle = tokio::spawn(peer_write_loop(writer, high_rx, rx));
     push_handle(&inner, write_handle);
     let read_inner = inner.clone();
     let read_id = peer.node_id.clone();
@@ -2210,9 +2326,10 @@ async fn handle_inbound(
         .context("TLS accept failed")?;
     let (mut reader, writer) = tokio::io::split(tls);
     let (tx, rx) = mpsc::unbounded_channel();
+    let (high_tx, high_rx) = mpsc::unbounded_channel();
     let conn_id = Uuid::new_v4().to_string();
     let writer_inner = inner.clone();
-    let handle = tokio::spawn(peer_write_loop(writer, rx));
+    let handle = tokio::spawn(peer_write_loop(writer, high_rx, rx));
     push_handle(&writer_inner, handle);
 
     let mut registered: Option<NodeId> = None;
@@ -2240,8 +2357,13 @@ async fn handle_inbound(
                     return Ok(());
                 }
                 let mut info = node;
-                if info.addr.trim().is_empty() || info.addr == "0.0.0.0" || info.addr == "::" {
+                if !peer_addr.ip().is_unspecified() {
                     info.addr = peer_addr.ip().to_string();
+                } else if info.addr.trim().is_empty() || info.addr == "0.0.0.0" || info.addr == "::" {
+                    info.addr = peer_addr.ip().to_string();
+                }
+                if info.input_port == 0 {
+                    info.input_port = DEFAULT_INPUT_PORT;
                 }
                 if info.node_id.trim().is_empty() {
                     bail!("pairing request has an empty node id");
@@ -2262,6 +2384,7 @@ async fn handle_inbound(
                 inner.upsert_peer_conn(
                     info.clone(),
                     tx.clone(),
+                    high_tx.clone(),
                     conn_id.clone(),
                     cert_fingerprint,
                     info.addr.clone(),
@@ -2286,12 +2409,18 @@ async fn handle_inbound(
                     bail!("untrusted peer {} fingerprint", node.node_id);
                 }
                 let mut info = node;
-                if info.addr.trim().is_empty() || info.addr == "0.0.0.0" {
+                if !peer_addr.ip().is_unspecified() {
                     info.addr = peer_addr.ip().to_string();
+                } else if info.addr.trim().is_empty() || info.addr == "0.0.0.0" || info.addr == "::" {
+                    info.addr = peer_addr.ip().to_string();
+                }
+                if info.input_port == 0 {
+                    info.input_port = DEFAULT_INPUT_PORT;
                 }
                 inner.upsert_peer_conn(
                     info.clone(),
                     tx.clone(),
+                    high_tx.clone(),
                     conn_id.clone(),
                     cert_fingerprint,
                     info.addr.clone(),
@@ -2309,6 +2438,7 @@ async fn handle_inbound(
 
     let node_id = registered.expect("registered peer");
     drop(tx);
+    drop(high_tx);
     peer_read_loop(inner, reader, node_id, conn_id).await;
     Ok(())
 }
@@ -2536,7 +2666,7 @@ fn spawn_heartbeat_loop(inner: Arc<RuntimeInner>) {
                             .collect()
                     };
                     for peer in peers {
-                        let _ = inner_for_task.send_to(
+                        let _ = inner_for_task.send_priority_to(
                             &peer,
                             MeshWireMessage::Heartbeat {
                                 node_id: inner_for_task.node_id.clone(),
@@ -2658,7 +2788,7 @@ async fn handle_wire(
             ack_at_ms,
         } => {
             if ack_at_ms.is_none() {
-                let _ = inner.send_to(
+                let _ = inner.send_priority_to(
                     &node_id,
                     MeshWireMessage::Heartbeat {
                         node_id: inner.node_id.clone(),
@@ -2672,13 +2802,18 @@ async fn handle_wire(
             }
         }
         MeshWireMessage::Telemetry { telemetry } => {
+            let mut ssh_changed = false;
             if let Some(peer) = source {
                 let mut peers = inner
                     .peers
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
                 if let Some(entry) = peers.get_mut(peer) {
-                    entry.info.ssh_enabled = telemetry.sshd_running.unwrap_or(false);
+                    let next_ssh = telemetry.sshd_running.unwrap_or(false);
+                    if entry.info.ssh_enabled != next_ssh {
+                        entry.info.ssh_enabled = next_ssh;
+                        ssh_changed = true;
+                    }
                 }
             }
             inner
@@ -2687,7 +2822,40 @@ async fn handle_wire(
                 .unwrap_or_else(|poison| poison.into_inner())
                 .insert(telemetry.node_id.clone(), telemetry.clone());
             inner.emit(MeshRuntimeEvent::Telemetry(telemetry));
-            inner.emit_state();
+            if ssh_changed {
+                inner.emit_state();
+            }
+        }
+        MeshWireMessage::Input { datagram } => {
+            let origin = source.unwrap_or(datagram.source_node.as_str());
+            if datagram.target_node == inner.node_id
+                && !inner.is_isolated(origin)
+                && inner.kvm_enabled.load(Ordering::Relaxed)
+            {
+                inner.emit(MeshRuntimeEvent::RemoteInput(datagram));
+            }
+        }
+        MeshWireMessage::NodeInfoUpdate { node } => {
+            if source == Some(node.node_id.as_str()) {
+                let mut updated = false;
+                {
+                    let mut peers = inner
+                        .peers
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(entry) = peers.get_mut(&node.node_id) {
+                        entry.info.name = node.name;
+                        entry.info.role = node.role;
+                        entry.info.displays = node.displays;
+                        entry.info.is_elevated = node.is_elevated;
+                        entry.info.has_accessibility = node.has_accessibility;
+                        updated = true;
+                    }
+                }
+                if updated {
+                    inner.emit_state();
+                }
+            }
         }
         MeshWireMessage::TopologySync { topology } => {
             if let Err(error) = inner.config.set_topology(topology) {
@@ -3084,6 +3252,144 @@ mod tests {
 
         a.shutdown();
         b2.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_priority_input_and_node_info_sync_and_offline_focus_reset() {
+        let dir_a = std::env::temp_dir().join(format!("meshdesk-kvm-tcp-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("meshdesk-kvm-tcp-b-{}", Uuid::new_v4()));
+
+        let a = MeshRuntime::start(MeshStartOptions {
+            node_name: Some("tcp-a".into()),
+            data_dir: Some(dir_a.clone()),
+            control_port: Some(0),
+            input_port: Some(0),
+            bind_addr: Some("127.0.0.1".into()),
+            advertise_addr: Some("127.0.0.1".into()),
+            disable_clipboard: true,
+            disable_mdns: true,
+            ..Default::default()
+        })
+        .await
+        .expect("start a");
+        let b = MeshRuntime::start(MeshStartOptions {
+            node_name: Some("tcp-b".into()),
+            data_dir: Some(dir_b.clone()),
+            control_port: Some(0),
+            input_port: Some(0),
+            bind_addr: Some("127.0.0.1".into()),
+            advertise_addr: Some("127.0.0.1".into()),
+            disable_clipboard: true,
+            disable_mdns: true,
+            ..Default::default()
+        })
+        .await
+        .expect("start b");
+
+        let pairing = b.start_pairing();
+        a.join_peer("127.0.0.1".into(), b.control_port(), pairing.code)
+            .await
+            .expect("pair");
+        let b_id = b.local_node_id();
+        let a_id = a.local_node_id();
+
+        // Update B as a Desktop with custom display and verify A receives NodeInfoUpdate.
+        let mut a_events = a.subscribe();
+        b.set_local_role(NodeRole::Desktop);
+        b.update_local_displays(
+            vec![DisplayRect {
+                id: "b-disp".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale: 1.0,
+                primary: true,
+            }],
+            true,
+            true,
+        );
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
+        let mut synced = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Some(peer_b) = a.state_snapshot().nodes.into_iter().find(|n| n.node_id == b_id) {
+                if peer_b.role == NodeRole::Desktop
+                    && peer_b.displays.len() == 1
+                    && peer_b.is_elevated
+                {
+                    synced = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(StdDuration::from_millis(40)).await;
+        }
+        assert!(synced, "NodeInfoUpdate must propagate role & displays to peers");
+
+        // KVM input events flow over the pinned TLS stream without relying on UDP.
+        let mut b_events = b.subscribe();
+        a.send_input_datagram(
+            &b_id,
+            InputEvent::EnterEdge {
+                edge: EdgeSide::Left,
+                norm_pos: 0.5,
+            },
+        )
+        .await
+        .expect("send EnterEdge");
+        a.send_input_datagram(&b_id, InputEvent::MouseMoveRel { dx: 24, dy: -12 })
+            .await
+            .expect("send MouseMoveRel");
+        a.send_input_datagram(
+            &b_id,
+            InputEvent::Key {
+                key: LogicalKey::H,
+                down: true,
+                mods: ModifierMask::EMPTY,
+            },
+        )
+        .await
+        .expect("send Key");
+
+        let mut received = Vec::new();
+        let input_deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
+        while received.len() < 3 && tokio::time::Instant::now() < input_deadline {
+            match tokio::time::timeout(StdDuration::from_millis(250), b_events.recv()).await {
+                Ok(Ok(MeshRuntimeEvent::RemoteInput(d))) => received.push(d.event),
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(received.len(), 3, "expected 3 KVM events over TLS TCP");
+        assert!(matches!(received[0], InputEvent::EnterEdge { .. }));
+        assert_eq!(received[1], InputEvent::MouseMoveRel { dx: 24, dy: -12 });
+
+        // Focusing B works while B is online; disconnecting B resets A's focus to A.
+        a.focus_node(&b_id).expect("focus online peer B");
+        assert_eq!(a.state_snapshot().focused_node_id, b_id);
+        b.shutdown();
+
+        let mut focus_reset = false;
+        let reset_deadline = tokio::time::Instant::now() + StdDuration::from_secs(4);
+        while tokio::time::Instant::now() < reset_deadline {
+            if a.state_snapshot().focused_node_id == a_id {
+                focus_reset = true;
+                break;
+            }
+            match tokio::time::timeout(StdDuration::from_millis(100), a_events.recv()).await {
+                Ok(Ok(MeshRuntimeEvent::Focus {
+                    focused_node_id, ..
+                })) if focused_node_id == a_id => {
+                    focus_reset = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(focus_reset, "offline peer must reset runtime focus to local");
+
+        a.shutdown();
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
     }

@@ -180,24 +180,50 @@ impl TopologyRouter {
     }
 
     pub fn set_nodes(&mut self, nodes: Vec<NodeInfo>) {
+        let prev_bounds = self.all_node_bounds();
         self.nodes = nodes;
         self.ensure_layout();
-        if !self.nodes.iter().any(|n| n.node_id == self.focused_node_id) {
+        let focused_valid = if let Some(node) =
+            self.nodes.iter().find(|n| n.node_id == self.focused_node_id)
+        {
+            node.is_local
+                || node.node_id == self.local_node_id
+                || node.status == PeerStatus::Online
+        } else {
+            false
+        };
+        if !focused_valid {
             self.focused_node_id = self
                 .nodes
                 .iter()
-                .find(|n| n.is_local)
+                .find(|n| n.is_local || n.node_id == self.local_node_id)
                 .map(|n| n.node_id.clone())
                 .or_else(|| self.nodes.first().map(|n| n.node_id.clone()))
                 .unwrap_or_default();
+            if let Some(bounds) = self.node_bounds(&self.focused_node_id.clone()) {
+                self.cursor = bounds.center();
+            }
+            self.edge_entry = None;
+        } else if self.all_node_bounds() != prev_bounds {
+            self.edge_entry = None;
         }
-        self.edge_entry = None;
     }
 
     pub fn set_config(&mut self, config: TopologyConfig) {
+        let prev_bounds = self.all_node_bounds();
+        let prev_hyst = self.config.edge_hysteresis_px;
         self.config = config;
         self.ensure_layout();
-        self.edge_entry = None;
+        if self.all_node_bounds() != prev_bounds || self.config.edge_hysteresis_px != prev_hyst {
+            self.edge_entry = None;
+        }
+    }
+
+    fn all_node_bounds(&self) -> Vec<(NodeId, CanvasRect)> {
+        self.nodes
+            .iter()
+            .filter_map(|n| self.node_bounds(&n.node_id).map(|b| (n.node_id.clone(), b)))
+            .collect()
     }
 
     pub fn local_node_id(&self) -> &str {
@@ -251,6 +277,12 @@ impl TopologyRouter {
 
     /// Place the cursor at the center of `node_id` and focus it.
     pub fn focus_node(&mut self, node_id: &str) -> bool {
+        let Some(node) = self.nodes.iter().find(|n| n.node_id == node_id) else {
+            return false;
+        };
+        if node_id != self.local_node_id && !node.is_local && node.status != PeerStatus::Online {
+            return false;
+        }
         if let Some(bounds) = self.node_bounds(node_id) {
             self.focused_node_id = node_id.to_string();
             self.cursor = bounds.center();
@@ -327,8 +359,67 @@ impl TopologyRouter {
     }
 
     fn ensure_layout(&mut self) {
-        if self.config.placements.is_empty() && !self.nodes.is_empty() {
+        if self.nodes.is_empty() {
+            return;
+        }
+        if self.config.placements.is_empty() {
             self.auto_layout();
+            return;
+        }
+
+        // Collect rects of nodes that already have an explicit placement.
+        let mut placed_rects: Vec<CanvasRect> = Vec::with_capacity(self.nodes.len());
+        let mut missing_nodes: Vec<&NodeInfo> = Vec::new();
+        for node in &self.nodes {
+            if let Some(p) = self
+                .config
+                .placements
+                .iter()
+                .find(|p| p.node_id == node.node_id)
+            {
+                placed_rects.push(node_bounds_at(node, Some(p)));
+            } else {
+                missing_nodes.push(node);
+            }
+        }
+
+        // If any two distinct placed nodes heavily overlap (>50% of the smaller
+        // node's area), re-lay out contiguously so edge crossing never deadlocks.
+        for i in 0..placed_rects.len() {
+            for j in (i + 1)..placed_rects.len() {
+                let a = placed_rects[i];
+                let b = placed_rects[j];
+                let ox = overlap_len(a.x, a.right(), b.x, b.right()) as i64;
+                let oy = overlap_len(a.y, a.bottom(), b.y, b.bottom()) as i64;
+                if ox > 0 && oy > 0 {
+                    let area_a = a.width as i64 * a.height as i64;
+                    let area_b = b.width as i64 * b.height as i64;
+                    let min_area = area_a.min(area_b).max(1);
+                    if ox * oy * 2 > min_area {
+                        self.auto_layout();
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Append any newly discovered/paired nodes contiguously to the right of
+        // the rightmost placed node instead of letting them default to (0, 0).
+        if !missing_nodes.is_empty() {
+            let mut next_x = placed_rects
+                .iter()
+                .map(|r| r.right())
+                .max()
+                .unwrap_or(0);
+            for node in missing_nodes {
+                let (local, _) = local_bounds(node);
+                self.config.placements.push(NodePlacement {
+                    node_id: node.node_id.clone(),
+                    x: next_x - local.x,
+                    y: -local.y,
+                });
+                next_x += local.width;
+            }
         }
     }
 
@@ -605,23 +696,31 @@ impl TopologyRouter {
             };
             let (eligible, distance, overlap) = match edge {
                 EdgeSide::Left => (
-                    bounds.right() <= from.x + 1 && bounds.overlaps_vertical(&from),
-                    from.x - bounds.right(),
+                    bounds.x < from.x
+                        && bounds.right() <= from.x + 32
+                        && bounds.overlaps_vertical(&from),
+                    (from.x - bounds.right()).max(0),
                     overlap_len(from.y, from.bottom(), bounds.y, bounds.bottom()),
                 ),
                 EdgeSide::Right => (
-                    bounds.x >= from.right() - 1 && bounds.overlaps_vertical(&from),
-                    bounds.x - from.right(),
+                    bounds.right() > from.right()
+                        && bounds.x >= from.right() - 32
+                        && bounds.overlaps_vertical(&from),
+                    (bounds.x - from.right()).max(0),
                     overlap_len(from.y, from.bottom(), bounds.y, bounds.bottom()),
                 ),
                 EdgeSide::Top => (
-                    bounds.bottom() <= from.y + 1 && bounds.overlaps_horizontal(&from),
-                    from.y - bounds.bottom(),
+                    bounds.y < from.y
+                        && bounds.bottom() <= from.y + 32
+                        && bounds.overlaps_horizontal(&from),
+                    (from.y - bounds.bottom()).max(0),
                     overlap_len(from.x, from.right(), bounds.x, bounds.right()),
                 ),
                 EdgeSide::Bottom => (
-                    bounds.y >= from.bottom() - 1 && bounds.overlaps_horizontal(&from),
-                    bounds.y - from.bottom(),
+                    bounds.bottom() > from.bottom()
+                        && bounds.y >= from.bottom() - 32
+                        && bounds.overlaps_horizontal(&from),
+                    (bounds.y - from.bottom()).max(0),
                     overlap_len(from.x, from.right(), bounds.x, bounds.right()),
                 ),
             };
@@ -996,5 +1095,50 @@ mod tests {
         assert!(step.changed);
         assert_eq!(step.focused_node_id, "win");
         assert_eq!(step.crossed_edge, Some(EdgeSide::Left));
+    }
+
+    #[test]
+    fn partial_placements_append_new_nodes_without_overlapping_local() {
+        let mac = node(
+            "mac",
+            OsKind::MacOs,
+            vec![display("mac-main", 0, 0, 1920, 1080, true)],
+            true,
+        );
+        let win = node(
+            "win",
+            OsKind::Windows,
+            vec![display("win-main", 0, 0, 2560, 1440, true)],
+            false,
+        );
+        let config = TopologyConfig {
+            placements: vec![NodePlacement {
+                node_id: "mac".to_string(),
+                x: 0,
+                y: 0,
+            }],
+            edge_hysteresis_px: 12,
+            hotkey_slots: BTreeMap::new(),
+        };
+        let mut router = TopologyRouter::new("mac".to_string(), vec![mac.clone()], config);
+        router.set_nodes(vec![mac, win]);
+        let mac_rect = router.node_bounds("mac").unwrap();
+        let win_rect = router.node_bounds("win").unwrap();
+        assert_eq!(mac_rect, CanvasRect::new(0, 0, 1920, 1080));
+        assert_eq!(win_rect, CanvasRect::new(1920, 0, 2560, 1440));
+    }
+
+    #[test]
+    fn focus_rejects_offline_peer_and_resets_when_focused_peer_drops() {
+        let mut router = three_node_router();
+        assert!(router.focus_node("win"));
+        assert_eq!(router.focused_node_id(), "win");
+
+        let mut updated = router.nodes().to_vec();
+        updated[1].status = PeerStatus::Offline;
+        router.set_nodes(updated);
+        assert_eq!(router.focused_node_id(), "mac");
+        assert!(router.is_local_focused());
+        assert!(!router.focus_node("win"));
     }
 }

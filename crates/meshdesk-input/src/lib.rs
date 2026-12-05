@@ -12,7 +12,7 @@ pub mod platform;
 pub mod remap;
 pub mod topology;
 
-pub use controller::KvmController;
+pub use controller::{KvmController, OutboundInput};
 pub use keymap::{
     linux_keycode_to_logical, logical_to_linux_keycode, logical_to_mac_keycode, logical_to_win,
     logical_to_win_scan, logical_to_win_vk, mac_flags_to_modifiers, mac_flags_to_mods,

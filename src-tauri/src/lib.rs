@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use meshdesk_core::telemetry::{current_process_rss_mb, release_process_memory};
 use meshdesk_core::{DesktopPreferences, MeshRuntime, MeshRuntimeEvent, MeshStartOptions};
-use meshdesk_input::{platform, KvmController, RemapEngine};
+use meshdesk_input::{platform, KvmController, OutboundInput, RemapEngine};
 use meshdesk_proto::{
     AuditEvent, AuditSource, ClipboardItem, ClipboardSyncMode, CustomTaskSpec, CustomTaskStatus,
-    FileTransferRecord, InputEvent, KeyChord, KeyRemapTestResult, MeshStateSnapshot,
-    NodeId, NodeInfo, OsKind, PairingSessionInfo, PeerStatus, PtySessionInfo, RemapMatrixConfig,
+    FileTransferRecord, InputEvent, KeyChord, KeyRemapTestResult, MeshStateSnapshot, NodeId,
+    NodeInfo, NodeRole, OsKind, PairingSessionInfo, PeerStatus, PtySessionInfo, RemapMatrixConfig,
     TopologyConfig,
 };
 use serde::Serialize;
@@ -38,7 +38,7 @@ use tracing::{debug, error, info, warn};
 
 const MINI_WIDTH: f64 = 356.0;
 const MINI_HEIGHT: f64 = 520.0;
-const HUD_WIDTH: f64 = 264.0;
+const HUD_WIDTH: f64 = 304.0;
 const HUD_HEIGHT: f64 = 48.0;
 
 /// Shared application state managed by Tauri.
@@ -53,6 +53,7 @@ pub struct DesktopState {
     hud_seq: AtomicU64,
     last_tray_active: AtomicBool,
     last_hud_state: Mutex<Option<(String, bool)>>,
+    last_explicit_focus_at: Mutex<Option<Instant>>,
     mini_opened_at: Mutex<Option<Instant>>,
     mini_closed_at: Mutex<Option<Instant>>,
     mini_ready: AtomicBool,
@@ -198,17 +199,23 @@ fn update_topology(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn focus_node(state: State<'_, DesktopState>, node_id: NodeId) -> Result<(), String> {
+fn focus_node(app: AppHandle, state: State<'_, DesktopState>, node_id: NodeId) -> Result<(), String> {
     let runtime = state.runtime.clone();
-    let old_focus = runtime.state_snapshot().focused_node_id;
+    runtime.focus_node(&node_id).map_err(err)?;
+    *state
+        .last_explicit_focus_at
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
     let events = state
         .controller(|controller| {
             controller.focus_node(&node_id);
-            controller.take_outbound()
+            controller.take_outbound_routed()
         })
         .unwrap_or_default();
-    runtime.focus_node(&node_id).map_err(err)?;
-    dispatch_to_old_focus(&runtime, &old_focus, &node_id, events);
+    dispatch_outbound_inputs(&runtime, events);
+    if node_id != runtime.local_node_id() {
+        close_mini_window(&app);
+    }
     Ok(())
 }
 
@@ -668,61 +675,91 @@ fn sync_controller_config(state: &DesktopState) {
 
 fn apply_kvm_enabled(state: &DesktopState, enabled: bool) -> bool {
     let runtime = state.runtime.clone();
-    let old_focus = runtime.state_snapshot().focused_node_id;
     let events = state
-        .controller(|controller| {
-            controller.set_kvm_enabled(enabled);
-            controller.take_outbound()
-        })
+        .controller(|controller| controller.set_kvm_enabled_routed(enabled))
         .unwrap_or_default();
     let applied = runtime.toggle_kvm_enabled(enabled);
-    send_events_to_old_peer(&runtime, &old_focus, events);
+    dispatch_outbound_inputs(&runtime, events);
     applied
 }
 
 fn apply_panic_release(state: &DesktopState) {
     let runtime = state.runtime.clone();
-    let old_focus = runtime.state_snapshot().focused_node_id;
     let events = state
         .controller(|controller| {
-            controller.set_kvm_enabled(false);
-            controller.panic_release()
+            let mut out = controller.set_kvm_enabled_routed(false);
+            out.extend(controller.panic_release_routed());
+            out
         })
         .unwrap_or_default();
     // Runtime-level panic broadcasts ReleaseAll to every online peer, emits
     // mesh:focus, records an audit event, and disables KVM.
     runtime.trigger_panic_release();
-    send_events_to_old_peer(&runtime, &old_focus, events);
+    dispatch_outbound_inputs(&runtime, events);
 }
 
-fn dispatch_to_old_focus(
-    runtime: &Arc<MeshRuntime>,
-    old_focus: &str,
-    new_focus: &str,
-    events: Vec<InputEvent>,
-) {
-    if old_focus != new_focus {
-        send_events_to_old_peer(runtime, old_focus, events);
+fn coalesce_outbound_inputs(events: Vec<OutboundInput>) -> Vec<OutboundInput> {
+    let mut out: Vec<OutboundInput> = Vec::with_capacity(events.len());
+    for item in events {
+        if let (Some(last), InputEvent::MouseMoveRel { dx, dy }) = (out.last_mut(), &item.event) {
+            if last.target_node_id == item.target_node_id {
+                if let InputEvent::MouseMoveRel {
+                    dx: ref mut ldx,
+                    dy: ref mut ldy,
+                } = last.event
+                {
+                    *ldx = ldx.saturating_add(*dx);
+                    *ldy = ldy.saturating_add(*dy);
+                    continue;
+                }
+            }
+        }
+        out.push(item);
     }
+    out
 }
 
-fn send_events_to_old_peer(
-    runtime: &Arc<MeshRuntime>,
-    old_focus: &str,
-    events: Vec<InputEvent>,
-) {
-    if events.is_empty() || old_focus.is_empty() || old_focus == runtime.local_node_id() {
+fn dispatch_outbound_inputs(runtime: &Arc<MeshRuntime>, events: Vec<OutboundInput>) {
+    if events.is_empty() {
         return;
     }
+    let local_id = runtime.local_node_id();
+    let events = coalesce_outbound_inputs(events);
     let runtime = runtime.clone();
-    let target = old_focus.to_string();
     tauri::async_runtime::spawn(async move {
-        for event in events {
-            if let Err(error) = runtime.send_input_datagram(&target, event).await {
-                debug!(%target, %error, "drop release event for previous KVM focus");
+        for item in events {
+            if item.target_node_id.is_empty() || item.target_node_id == local_id {
+                continue;
+            }
+            if let Err(error) = runtime
+                .send_input_datagram(&item.target_node_id, item.event)
+                .await
+            {
+                debug!(target = %item.target_node_id, %error, "drop KVM outbound event");
             }
         }
     });
+}
+
+fn return_kvm_to_local(app: &AppHandle) {
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return;
+    };
+    let local_id = state.runtime.local_node_id();
+    let (was_remote, events) = state
+        .controller(|controller| {
+            let was_remote = controller.is_remote_focused();
+            if was_remote {
+                controller.focus_node(&local_id);
+            }
+            (was_remote, controller.take_outbound_routed())
+        })
+        .unwrap_or((false, Vec::new()));
+    if was_remote {
+        let _ = state.runtime.focus_node(&local_id);
+        dispatch_outbound_inputs(&state.runtime, events);
+        refresh_tray_menu(app);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +829,13 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
             kvm_enabled,
         } => {
             let should_hud = if let Some(state) = app.try_state::<DesktopState>() {
+                if focused_node_id == state.runtime.local_node_id() {
+                    let _ = state.controller(|controller| {
+                        if controller.is_remote_focused() {
+                            controller.focus_node(&focused_node_id);
+                        }
+                    });
+                }
                 let mut prev = state
                     .last_hud_state
                     .lock()
@@ -867,7 +911,7 @@ fn spawn_kvm_loop(app: AppHandle) {
             };
             let runtime = state.runtime.clone();
             let local_node_id = runtime.local_node_id();
-            let (events, old_focus, new_focus, kvm_active) = {
+            let (events, old_focus, new_focus, kvm_active, still_remote) = {
                 let mut guard = state
                     .controller
                     .lock()
@@ -876,12 +920,13 @@ fn spawn_kvm_loop(app: AppHandle) {
                     Some(controller) => {
                         let kvm_active = controller.kvm_enabled();
                         let old_focus = controller.router().focused_node_id().to_string();
-                        let mut events = controller.take_outbound();
-                        events.extend(controller.poll());
+                        let mut events = controller.take_outbound_routed();
+                        events.extend(controller.poll_routed());
                         let new_focus = controller.router().focused_node_id().to_string();
-                        (events, old_focus, new_focus, kvm_active)
+                        let still_remote = controller.is_remote_focused();
+                        (events, old_focus, new_focus, kvm_active, still_remote)
                     }
-                    None => (Vec::new(), String::new(), String::new(), false),
+                    None => (Vec::new(), String::new(), String::new(), false, false),
                 }
             };
             // Drop the borrow of `state` before awaiting network sends.
@@ -889,35 +934,44 @@ fn spawn_kvm_loop(app: AppHandle) {
 
             let has_release_all = events
                 .iter()
-                .any(|event| matches!(event, InputEvent::ReleaseAll));
+                .any(|item| matches!(item.event, InputEvent::ReleaseAll));
             let has_leave_focus = events
                 .iter()
-                .any(|event| matches!(event, InputEvent::LeaveFocus));
-            // A normal edge exit emits ReleaseAll *and* LeaveFocus. The panic
-            // hotkey (or an explicit ReleaseAll) releases everything, focuses
-            // the local node, and has no LeaveFocus event.
+                .any(|item| matches!(item.event, InputEvent::LeaveFocus));
+            // A normal edge exit or triple-Esc emits ReleaseAll *and* LeaveFocus.
+            // The 4-key panic hotkey releases everything, focuses local, and has
+            // no LeaveFocus event.
             let panic = has_release_all
                 && !has_leave_focus
                 && !new_focus.is_empty()
                 && new_focus == local_node_id;
 
-            for event in events {
-                let target = match &event {
-                    InputEvent::ReleaseAll | InputEvent::LeaveFocus => old_focus.as_str(),
-                    InputEvent::Key { down: false, .. } => old_focus.as_str(),
-                    _ => new_focus.as_str(),
-                };
-                if target.is_empty() || target == local_node_id {
+            let events = coalesce_outbound_inputs(events);
+            let mut active_send_failed = false;
+            for item in events {
+                if item.target_node_id.is_empty() || item.target_node_id == local_node_id {
                     continue;
                 }
-                if let Err(error) = runtime.send_input_datagram(target, event).await {
-                    debug!(target, %error, "KVM input forwarding failed");
+                if let Err(error) = runtime
+                    .send_input_datagram(&item.target_node_id, item.event)
+                    .await
+                {
+                    warn!(target = %item.target_node_id, %error, "KVM input forwarding failed");
+                    if item.target_node_id == new_focus && new_focus != local_node_id {
+                        active_send_failed = true;
+                        break;
+                    }
                 }
             }
 
-            if !new_focus.is_empty() && new_focus != old_focus {
+            if active_send_failed {
+                return_kvm_to_local(&app);
+            } else if !new_focus.is_empty() && new_focus != old_focus {
                 if let Err(error) = runtime.focus_node(&new_focus) {
-                    debug!(focus = %new_focus, %error, "sync KVM focus failed");
+                    warn!(focus = %new_focus, %error, "sync KVM focus failed; reverting to local");
+                    if new_focus != local_node_id {
+                        return_kvm_to_local(&app);
+                    }
                 }
             }
             if panic {
@@ -927,8 +981,10 @@ fn spawn_kvm_loop(app: AppHandle) {
                 runtime.trigger_panic_release();
             }
 
-            let delay = if kvm_active {
-                Duration::from_millis(8)
+            let delay = if kvm_active && still_remote {
+                Duration::from_millis(4)
+            } else if kvm_active {
+                Duration::from_millis(16)
             } else {
                 Duration::from_millis(100)
             };
@@ -986,10 +1042,11 @@ fn spawn_env_watcher(app: AppHandle) {
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner());
                     if guard.is_none() {
-                        if let Ok(mut c) = KvmController::new(
+                        if let Ok(mut c) = KvmController::new_with_matrix(
                             snapshot.local_node_id,
                             snapshot.nodes,
                             snapshot.topology,
+                            state.runtime.get_keymap_config(),
                         ) {
                             c.set_corner_deadzone_px(deadzone);
                             *guard = Some(c);
@@ -1817,16 +1874,23 @@ fn refresh_tray_menu(app: &AppHandle) {
 fn handle_tray_menu(app: &AppHandle, id: &str) {
     if let Some(node_id) = id.strip_prefix("focus::") {
         if let Some(state) = app.try_state::<DesktopState>() {
-            let old_focus = state.runtime.state_snapshot().focused_node_id;
-            let events = state
-                .controller(|controller| {
-                    let _ = controller.focus_node(node_id);
-                    controller.take_outbound()
-                })
-                .unwrap_or_default();
-            let _ = state.runtime.focus_node(node_id);
-            send_events_to_old_peer(&state.runtime, &old_focus, events);
-            refresh_tray_menu(app);
+            if state.runtime.focus_node(node_id).is_ok() {
+                *state
+                    .last_explicit_focus_at
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+                let events = state
+                    .controller(|controller| {
+                        controller.focus_node(node_id);
+                        controller.take_outbound_routed()
+                    })
+                    .unwrap_or_default();
+                dispatch_outbound_inputs(&state.runtime, events);
+                if node_id != state.runtime.local_node_id() {
+                    close_mini_window(app);
+                }
+                refresh_tray_menu(app);
+            }
         }
         return;
     }
@@ -2014,6 +2078,7 @@ pub fn run() {
                 })?;
 
             // Surface local hardware facts into the shared node snapshot.
+            runtime.set_local_role(NodeRole::Desktop);
             let displays = platform::detect_displays();
             let elevated = is_process_elevated();
             let accessibility = platform::has_accessibility_permission();
@@ -2021,10 +2086,11 @@ pub fn run() {
 
             let prefs = runtime.desktop_preferences();
             let snapshot = runtime.state_snapshot();
-            let controller = match KvmController::new(
+            let controller = match KvmController::new_with_matrix(
                 snapshot.local_node_id.clone(),
                 snapshot.nodes.clone(),
                 snapshot.topology.clone(),
+                runtime.get_keymap_config(),
             ) {
                 Ok(mut controller) => {
                     controller.set_corner_deadzone_px(prefs.edge_corner_deadzone_px);
@@ -2062,6 +2128,7 @@ pub fn run() {
                     snapshot.focused_node_id.clone(),
                     snapshot.kvm_enabled,
                 ))),
+                last_explicit_focus_at: Mutex::new(None),
                 mini_opened_at: Mutex::new(None),
                 mini_closed_at: Mutex::new(None),
                 mini_ready: AtomicBool::new(false),
@@ -2154,6 +2221,26 @@ pub fn run() {
                 if !quitting {
                     api.prevent_close();
                     close_mini_window(app);
+                }
+            }
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Focused(true),
+                ..
+            } if label == "main" || label == "mini" => {
+                let allow_auto_release = app
+                    .try_state::<DesktopState>()
+                    .map(|state| {
+                        state
+                            .last_explicit_focus_at
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .map(|at| at.elapsed() > Duration::from_millis(450))
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(false);
+                if allow_auto_release {
+                    return_kvm_to_local(app);
                 }
             }
             RunEvent::WindowEvent {

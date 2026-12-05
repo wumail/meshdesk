@@ -7,16 +7,29 @@
 //! APIs run.
 
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use meshdesk_proto::{
     DisplayRect, InputDatagram, InputEvent, KeyChord, LogicalKey, ModifierMask, NodeId, NodeInfo,
-    OsKind, RemapMatrixConfig, RemapTarget, TopologyConfig,
+    OsKind, PeerStatus, RemapMatrixConfig, RemapTarget, TopologyConfig,
 };
+use parking_lot::Mutex;
 
 use crate::platform::{self, CapturedInput, InputCapture, InputInjector};
 use crate::remap::{default_matrix_config, is_panic_hotkey, RemapEngine, StuckKeyGuard};
 use crate::topology::{StepResult, TopologyRouter};
+
+const REMOTE_ECHO_GUARD: Duration = Duration::from_millis(400);
+
+/// One remapped outbound event together with the exact peer node ID that
+/// should receive it (ensuring `ReleaseAll`/`LeaveFocus` go to the previous
+/// target even when focus has already moved back to local or another peer).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboundInput {
+    pub target_node_id: NodeId,
+    pub event: InputEvent,
+}
 
 /// High-level KVM orchestration facade.
 pub struct KvmController {
@@ -30,7 +43,8 @@ pub struct KvmController {
     scroll_invert: bool,
     tx: Option<Sender<CapturedInput>>,
     rx: Option<Receiver<CapturedInput>>,
-    outbound: Vec<InputEvent>,
+    outbound: Vec<OutboundInput>,
+    last_remote_input: Mutex<Option<Instant>>,
 }
 
 impl KvmController {
@@ -87,6 +101,7 @@ impl KvmController {
             tx: None,
             rx: None,
             outbound: Vec::new(),
+            last_remote_input: Mutex::new(None),
         };
         controller.refresh_focus_runtime();
         controller
@@ -121,7 +136,13 @@ impl KvmController {
     }
 
     pub fn is_remote_focused(&self) -> bool {
-        self.kvm_enabled && !self.router.is_local_focused()
+        self.kvm_enabled
+            && !self.router.is_local_focused()
+            && self
+                .router
+                .focused_node()
+                .map(|n| n.status == PeerStatus::Online)
+                .unwrap_or(false)
     }
 
     pub fn is_remote_capture_active(&self) -> bool {
@@ -181,6 +202,14 @@ impl KvmController {
     /// Drain queued platform events, remap them and return the events that
     /// should be sent to the currently focused remote node.
     pub fn poll(&mut self) -> Vec<InputEvent> {
+        self.poll_routed()
+            .into_iter()
+            .map(|item| item.event)
+            .collect()
+    }
+
+    /// Drain queued platform events with explicit target attribution per event.
+    pub fn poll_routed(&mut self) -> Vec<OutboundInput> {
         let mut queued = Vec::new();
         if let Some(rx) = &self.rx {
             while let Ok(input) = rx.try_recv() {
@@ -189,7 +218,7 @@ impl KvmController {
         }
         let mut all = Vec::with_capacity(queued.len());
         for input in queued {
-            all.extend(self.handle_captured(input));
+            all.extend(self.handle_captured_routed(input));
         }
         all
     }
@@ -197,16 +226,32 @@ impl KvmController {
     /// Process one captured event. Returns outbound events for the focused
     /// remote node (empty when local focus is active).
     pub fn handle_captured(&mut self, input: CapturedInput) -> Vec<InputEvent> {
+        self.handle_captured_routed(input)
+            .into_iter()
+            .map(|item| item.event)
+            .collect()
+    }
+
+    /// Process one captured event, returning target-attributed outbound items.
+    pub fn handle_captured_routed(&mut self, input: CapturedInput) -> Vec<OutboundInput> {
         self.outbound.clear();
         if let (Some((lx, ly)), InputEvent::MouseMoveRel { dx, dy }) =
             (input.local_cursor, &input.event)
         {
-            if self.kvm_enabled && self.router.is_local_focused() {
+            let suppressed_by_remote = self
+                .last_remote_input
+                .lock()
+                .map(|at| at.elapsed() < REMOTE_ECHO_GUARD)
+                .unwrap_or(false);
+            if !suppressed_by_remote && self.kvm_enabled && self.router.is_local_focused() {
                 let step = self.router.handle_local_cursor(lx, ly, *dx, *dy);
                 if step.changed {
                     self.refresh_focus_runtime();
                     if let (Some(edge), Some(norm_pos)) = (step.crossed_edge, step.norm_pos) {
-                        self.outbound.push(InputEvent::EnterEdge { edge, norm_pos });
+                        self.push_outbound(
+                            step.focused_node_id,
+                            InputEvent::EnterEdge { edge, norm_pos },
+                        );
                     }
                 }
             }
@@ -220,12 +265,14 @@ impl KvmController {
             InputEvent::MouseMoveRel { dx, dy } => self.handle_mouse_move_rel(dx, dy),
             InputEvent::MouseMoveAbs { nx, ny } => {
                 if self.is_remote_focused() {
-                    self.outbound.push(InputEvent::MouseMoveAbs { nx, ny });
+                    let target = self.router.focused_node_id().to_string();
+                    self.push_outbound(target, InputEvent::MouseMoveAbs { nx, ny });
                 }
             }
             InputEvent::MouseButton { button, down } => {
                 if self.is_remote_focused() {
-                    self.outbound.push(InputEvent::MouseButton { button, down });
+                    let target = self.router.focused_node_id().to_string();
+                    self.push_outbound(target, InputEvent::MouseButton { button, down });
                 }
             }
             InputEvent::MouseScroll { dx, dy } => {
@@ -233,18 +280,29 @@ impl KvmController {
                     let dy = if self.scroll_invert { -dy } else { dy };
                     let dx = if self.scroll_invert { -dx } else { dx };
                     if dx != 0 || dy != 0 {
-                        self.outbound.push(InputEvent::MouseScroll { dx, dy });
+                        let target = self.router.focused_node_id().to_string();
+                        self.push_outbound(target, InputEvent::MouseScroll { dx, dy });
                     }
                 }
             }
             InputEvent::ReleaseAll => self.append_panic_release(true),
             InputEvent::LeaveFocus => {
-                self.capture.set_capture_remote(false);
+                let old_target = self.router.focused_node_id().to_string();
+                let was_remote = self.is_remote_focused();
+                if was_remote {
+                    self.append_release_active_to(&old_target);
+                    self.push_outbound(old_target, InputEvent::LeaveFocus);
+                }
+                if self.capture.is_remote_active() {
+                    self.capture.set_capture_remote(false);
+                }
                 self.focus_local_internal();
+                self.refresh_focus_runtime();
             }
             InputEvent::EnterEdge { .. } => {
                 if self.is_remote_focused() {
-                    self.outbound.push(input.event);
+                    let target = self.router.focused_node_id().to_string();
+                    self.push_outbound(target, input.event);
                 }
             }
         }
@@ -258,10 +316,17 @@ impl KvmController {
         if !self.router.focus_node(node_id) {
             return false;
         }
-        if old != self.router.focused_node_id() && was_remote {
-            self.append_release_active();
+        let now_id = self.router.focused_node_id().to_string();
+        if old != now_id && was_remote {
+            self.append_release_active_to(&old);
+            if self.router.is_local_focused() {
+                self.push_outbound(&old, InputEvent::LeaveFocus);
+            }
         }
         self.refresh_focus_runtime();
+        if old != now_id && self.is_remote_focused() {
+            self.push_outbound(now_id, InputEvent::MouseMoveAbs { nx: 0.5, ny: 0.5 });
+        }
         true
     }
 
@@ -270,7 +335,7 @@ impl KvmController {
         let old = self.router.focused_node_id().to_string();
         let node = self.router.focus_by_slot(slot)?;
         if old != node && was_remote {
-            self.append_release_active();
+            self.append_release_active_to(&old);
         }
         self.refresh_focus_runtime();
         Some(node)
@@ -281,22 +346,26 @@ impl KvmController {
     /// outbound buffer (retrieve with [`Self::take_outbound`]).
     pub fn step_cursor(&mut self, dx: i32, dy: i32) -> StepResult {
         let was_remote = self.is_remote_focused();
+        let old = self.router.focused_node_id().to_string();
         let step = self.router.step_cursor(dx, dy);
         if step.changed {
             if was_remote {
-                self.append_release_active();
+                self.append_release_active_to(&old);
             }
             self.refresh_focus_runtime();
             if self.router.is_local_focused() {
                 if was_remote {
-                    self.outbound.push(InputEvent::LeaveFocus);
+                    self.push_outbound(old, InputEvent::LeaveFocus);
                 }
                 if let Some((cx, cy)) = step.target_pixel {
                     let (ox, oy) = self.router.local_placement_offset();
                     self.capture.set_local_cursor_pos(cx - ox, cy - oy);
                 }
             } else if let (Some(edge), Some(norm_pos)) = (step.crossed_edge, step.norm_pos) {
-                self.outbound.push(InputEvent::EnterEdge { edge, norm_pos });
+                self.push_outbound(
+                    step.focused_node_id.clone(),
+                    InputEvent::EnterEdge { edge, norm_pos },
+                );
             }
         }
         step
@@ -304,25 +373,51 @@ impl KvmController {
 
     /// Return outbound events accumulated by focus/edge transitions.
     pub fn take_outbound(&mut self) -> Vec<InputEvent> {
+        self.take_outbound_routed()
+            .into_iter()
+            .map(|item| item.event)
+            .collect()
+    }
+
+    /// Return target-attributed outbound events accumulated by focus/edge transitions.
+    pub fn take_outbound_routed(&mut self) -> Vec<OutboundInput> {
         std::mem::take(&mut self.outbound)
     }
 
     /// Emergency: release remote keys, restore local capture, focus local.
     pub fn panic_release(&mut self) -> Vec<InputEvent> {
+        self.panic_release_routed()
+            .into_iter()
+            .map(|item| item.event)
+            .collect()
+    }
+
+    /// Target-attributed variant of [`Self::panic_release`].
+    pub fn panic_release_routed(&mut self) -> Vec<OutboundInput> {
         self.outbound.clear();
         self.append_panic_release(true);
         std::mem::take(&mut self.outbound)
     }
 
     pub fn set_kvm_enabled(&mut self, enabled: bool) -> Vec<InputEvent> {
+        self.set_kvm_enabled_routed(enabled)
+            .into_iter()
+            .map(|item| item.event)
+            .collect()
+    }
+
+    pub fn set_kvm_enabled_routed(&mut self, enabled: bool) -> Vec<OutboundInput> {
         if self.kvm_enabled == enabled {
             return Vec::new();
         }
         self.outbound.clear();
         if !enabled && self.is_remote_focused() {
-            self.append_release_active();
-            self.outbound.push(InputEvent::LeaveFocus);
-            self.capture.set_capture_remote(false);
+            let old = self.router.focused_node_id().to_string();
+            self.append_release_active_to(&old);
+            self.push_outbound(old, InputEvent::LeaveFocus);
+            if self.capture.is_remote_active() {
+                self.capture.set_capture_remote(false);
+            }
             self.focus_local_internal();
         }
         self.kvm_enabled = enabled;
@@ -341,6 +436,14 @@ impl KvmController {
     /// been remapped by the sender, so it is injected directly into the local
     /// OS input stack.
     pub fn handle_remote_input(&self, datagram: &InputDatagram) -> Result<()> {
+        if matches!(datagram.event, InputEvent::LeaveFocus | InputEvent::ReleaseAll) {
+            *self.last_remote_input.lock() = None;
+        } else {
+            *self.last_remote_input.lock() = Some(Instant::now());
+            if self.capture.is_remote_active() {
+                self.capture.set_capture_remote(false);
+            }
+        }
         self.inject(&datagram.event)
     }
 
@@ -375,7 +478,7 @@ impl KvmController {
                 let old_id = self.router.focused_node_id().to_string();
                 if let Some(target_id) = self.focus_by_slot(slot) {
                     if target_id != old_id && self.router.is_local_focused() && was_remote {
-                        self.outbound.push(InputEvent::LeaveFocus);
+                        self.push_outbound(old_id, InputEvent::LeaveFocus);
                     }
                     return;
                 }
@@ -392,11 +495,14 @@ impl KvmController {
         // the currently resolved profile.
         if !down {
             if let Some(chord) = self.guard.on_up(key) {
-                self.outbound.push(InputEvent::Key {
-                    key: chord.key,
-                    down: false,
-                    mods: chord.mods,
-                });
+                self.push_outbound(
+                    target_node,
+                    InputEvent::Key {
+                        key: chord.key,
+                        down: false,
+                        mods: chord.mods,
+                    },
+                );
             }
             return;
         }
@@ -415,11 +521,14 @@ impl KvmController {
             RemapTarget::Chord(chord) => chord,
         };
         self.guard.on_key_down(key, chord.clone());
-        self.outbound.push(InputEvent::Key {
-            key: chord.key,
-            down: true,
-            mods: chord.mods,
-        });
+        self.push_outbound(
+            target_node,
+            InputEvent::Key {
+                key: chord.key,
+                down: true,
+                mods: chord.mods,
+            },
+        );
     }
 
     fn handle_mouse_move_rel(&mut self, dx: i32, dy: i32) {
@@ -428,7 +537,8 @@ impl KvmController {
         }
         let step = self.step_cursor(dx, dy);
         if !step.changed {
-            self.outbound.push(InputEvent::MouseMoveRel { dx, dy });
+            let target = self.router.focused_node_id().to_string();
+            self.push_outbound(target, InputEvent::MouseMoveRel { dx, dy });
         }
     }
 
@@ -437,9 +547,22 @@ impl KvmController {
         Some((node.os, node.node_id.clone()))
     }
 
+    fn push_outbound(&mut self, target_node_id: impl Into<NodeId>, event: InputEvent) {
+        let target_node_id = target_node_id.into();
+        if target_node_id.is_empty() || target_node_id == self.router.local_node_id() {
+            return;
+        }
+        self.outbound.push(OutboundInput {
+            target_node_id,
+            event,
+        });
+    }
+
     fn refresh_focus_runtime(&mut self) {
         let remote = self.is_remote_focused();
-        self.capture.set_capture_remote(remote);
+        if self.capture.is_remote_active() != remote {
+            self.capture.set_capture_remote(remote);
+        }
         self.refresh_hotkey_mask(remote);
         if remote {
             self.refresh_scroll_invert();
@@ -498,20 +621,30 @@ impl KvmController {
         self.scroll_invert = false;
     }
 
-    fn append_release_active(&mut self) {
-        for (key, mods) in self.guard.panic_release_all() {
-            self.outbound.push(InputEvent::Key {
-                key,
-                down: false,
-                mods,
-            });
+    fn append_release_active_to(&mut self, target: &str) {
+        let keys = self.guard.panic_release_all();
+        if target.is_empty() || target == self.router.local_node_id() {
+            return;
         }
-        self.outbound.push(InputEvent::ReleaseAll);
+        for (key, mods) in keys {
+            self.push_outbound(
+                target,
+                InputEvent::Key {
+                    key,
+                    down: false,
+                    mods,
+                },
+            );
+        }
+        self.push_outbound(target, InputEvent::ReleaseAll);
     }
 
     fn append_panic_release(&mut self, restore_local: bool) {
-        self.append_release_active();
-        self.capture.set_capture_remote(false);
+        let target = self.router.focused_node_id().to_string();
+        self.append_release_active_to(&target);
+        if self.capture.is_remote_active() {
+            self.capture.set_capture_remote(false);
+        }
         if restore_local {
             self.focus_local_internal();
         }
@@ -811,5 +944,121 @@ mod tests {
         assert_eq!(c.router().focused_node_id(), "mac");
         assert!(!c.is_remote_capture_active());
         assert!(out.iter().any(|e| matches!(e, InputEvent::LeaveFocus)));
+    }
+
+    struct CountingCapture {
+        remote: std::sync::atomic::AtomicBool,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingCapture {
+        fn new(calls: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                remote: std::sync::atomic::AtomicBool::new(false),
+                calls,
+            }
+        }
+    }
+
+    impl crate::platform::InputCapture for CountingCapture {
+        fn start(&self, _cb: Box<dyn FnMut(CapturedInput) + Send>) -> Result<()> {
+            Ok(())
+        }
+        fn set_capture_remote(&self, active: bool) {
+            self.remote.store(active, std::sync::atomic::Ordering::SeqCst);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn stop(&self) {}
+        fn is_remote_active(&self) -> bool {
+            self.remote.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn refresh_focus_runtime_is_idempotent_across_state_ticks() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nodes = vec![
+            node(
+                "mac",
+                OsKind::MacOs,
+                vec![display("mac-main", 0, 0, 1920, 1080, true)],
+                true,
+            ),
+            node(
+                "win",
+                OsKind::Windows,
+                vec![display("win-main", 0, 0, 2560, 1440, true)],
+                false,
+            ),
+        ];
+        let topology = TopologyConfig {
+            placements: Vec::new(),
+            edge_hysteresis_px: 12,
+            hotkey_slots: slots_for_nodes(&nodes),
+        };
+        let mut c = KvmController::with_platform(
+            "mac".to_string(),
+            OsKind::MacOs,
+            nodes.clone(),
+            topology.clone(),
+            default_matrix_config(),
+            Box::new(CountingCapture::new(calls.clone())),
+            Box::new(NullInjector::new()),
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(c.focus_node("win"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Repeated telemetry/topology sync ticks must never re-warp or re-lock capture.
+        for _ in 0..10 {
+            c.set_nodes(nodes.clone());
+            c.set_topology(topology.clone());
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Dropping peer offline must automatically unlock local capture.
+        let mut offline = nodes.clone();
+        offline[1].status = PeerStatus::Offline;
+        c.set_nodes(offline);
+        assert!(!c.is_remote_capture_active());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn leave_focus_and_routed_attribution_unlock_without_disabling_kvm() {
+        let mut c = controller();
+        assert!(c.focus_node("win"));
+        let focus_out = c.take_outbound_routed();
+        assert!(focus_out.iter().any(|o| {
+            o.target_node_id == "win"
+                && matches!(o.event, InputEvent::MouseMoveAbs { .. })
+        }));
+
+        // Triple-Esc emits LeaveFocus -> sends ReleaseAll + LeaveFocus to "win"
+        // and restores local focus with KVM still enabled.
+        let out = c.handle_captured_routed(CapturedInput::new(InputEvent::LeaveFocus));
+        assert!(c.kvm_enabled());
+        assert!(c.router().is_local_focused());
+        assert!(!c.is_remote_capture_active());
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|o| o.target_node_id == "win"));
+        assert_eq!(out[0].event, InputEvent::ReleaseAll);
+        assert_eq!(out[1].event, InputEvent::LeaveFocus);
+    }
+
+    #[test]
+    fn remote_input_suppresses_echo_edge_crossing() {
+        let mut c = controller();
+        let datagram = InputDatagram {
+            seq: 1,
+            source_node: "win".to_string(),
+            target_node: "mac".to_string(),
+            event: InputEvent::MouseMoveRel { dx: 10, dy: 0 },
+        };
+        c.handle_remote_input(&datagram).unwrap();
+        let mac = c.router().node_bounds("mac").unwrap();
+        let out = c.handle_captured(CapturedInput::local_move(mac.width - 1, mac.center().1, 10, 0));
+        assert!(out.is_empty());
+        assert!(c.router().is_local_focused());
     }
 }

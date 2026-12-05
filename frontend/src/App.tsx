@@ -43,6 +43,23 @@ function AppContent() {
     onError: (msg) => toast(`检查更新失败：${msg}`, "error"),
   });
 
+  const goView = useCallback((next: ViewKey) => setView(next), []);
+
+  const openTerminal = useCallback(
+    (nodeId: string) => {
+      setSelectedNodeId(nodeId);
+      requestSeq.current += 1;
+      setTerminalRequest({ nodeId, nonce: requestSeq.current });
+      setView("terminal");
+    },
+    [setSelectedNodeId],
+  );
+
+  const openPairing = useCallback((peer?: DiscoveredPeer) => {
+    setPairingPeer(peer ?? null);
+    setPairingOpen(true);
+  }, []);
+
   const openUpdates = useCallback(() => {
     setUpdateOpen(true);
     if (
@@ -56,13 +73,69 @@ function AppContent() {
 
   const enterLightweight = useCallback(() => {
     if (!isTauri) {
-      toast("后台轻量模式将在桌面端销毁 WebView 窗口并驻留系统托盘（浏览器预览仅作演示）", "info");
+      toast("提示：在桌面端点击将销毁主窗口 WebView 并弹出轻量化 Mini 控制台（预览模式可访问 ?mode=mini 查看）", "info");
       return;
     }
-    void api.enterLightweightMode().catch((err) => {
+    void api.enterLightweightMode(true).catch((err) => {
       toast(`进入轻量模式失败：${String(err)}`, "error");
     });
   }, [toast]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const paramView = params.get("view") as ViewKey | null;
+    const paramNode = params.get("node");
+    const paramAction = params.get("action");
+    if (paramNode) setSelectedNodeId(paramNode);
+    if (paramView && VIEWS.some((item) => item.key === paramView)) {
+      setView(paramView);
+    }
+    if (paramAction === "pairing") {
+      setPairingPeer(null);
+      setPairingOpen(true);
+    } else if (paramAction === "updates") {
+      setUpdateOpen(true);
+      void updater.checkForUpdate();
+    } else if (paramAction === "terminal" && paramNode) {
+      openTerminal(paramNode);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ view?: string | null; nodeId?: string | null; action?: string | null }>(
+          "mesh:navigate",
+          (event) => {
+            const payload = event.payload ?? {};
+            if (payload.nodeId) setSelectedNodeId(payload.nodeId);
+            if (payload.view && VIEWS.some((item) => item.key === payload.view)) {
+              setView(payload.view as ViewKey);
+            }
+            if (payload.action === "pairing") {
+              openPairing();
+            } else if (payload.action === "updates") {
+              openUpdates();
+            } else if (payload.action === "terminal" && payload.nodeId) {
+              openTerminal(payload.nodeId);
+            }
+          },
+        ),
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [openPairing, openTerminal, openUpdates, setSelectedNodeId]);
 
   const toggleCloseToLightweight = useCallback(() => {
     const next = !(runtimeStats?.closeToLightweight ?? true);
@@ -126,24 +199,7 @@ function AppContent() {
       cancelled = true;
       unlisten?.();
     };
-  }, [updater.checkForUpdate]);
-
-  const goView = useCallback((next: ViewKey) => setView(next), []);
-
-  const openTerminal = useCallback(
-    (nodeId: string) => {
-      setSelectedNodeId(nodeId);
-      requestSeq.current += 1;
-      setTerminalRequest({ nodeId, nonce: requestSeq.current });
-      setView("terminal");
-    },
-    [setSelectedNodeId],
-  );
-
-  const openPairing = useCallback((peer?: DiscoveredPeer) => {
-    setPairingPeer(peer ?? null);
-    setPairingOpen(true);
-  }, []);
+  }, [openUpdates]);
 
   useEffect(() => {
     const current = VIEWS.find((item) => item.key === view);

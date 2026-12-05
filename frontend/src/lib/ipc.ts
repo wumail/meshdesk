@@ -28,7 +28,14 @@ export interface RuntimeStats {
   processRssMb: number;
   lightweightMode: boolean;
   closeToLightweight: boolean;
+  miniPinned: boolean;
   connectedPeers: number;
+}
+
+export interface MainWindowTarget {
+  view?: string | null;
+  nodeId?: string | null;
+  action?: string | null;
 }
 
 export const isTauri =
@@ -230,8 +237,34 @@ export const api = {
   },
 
   // Runtime & lightweight background mode --------------------------------------
-  enterLightweightMode(): Promise<void> {
-    return isTauri ? invoke<void>("enter_lightweight_mode") : mock.enterLightweightMode();
+  enterLightweightMode(showMini = true): Promise<void> {
+    return isTauri
+      ? invoke<void>("enter_lightweight_mode", { showMini })
+      : mock.enterLightweightMode(showMini);
+  },
+
+  openMainWindow(target?: MainWindowTarget): Promise<void> {
+    return isTauri
+      ? invoke<void>("open_main_window", {
+          view: target?.view ?? null,
+          nodeId: target?.nodeId ?? null,
+          action: target?.action ?? null,
+        })
+      : mock.openMainWindow(target);
+  },
+
+  dismissMiniWindow(): Promise<void> {
+    return isTauri ? invoke<void>("dismiss_mini_window") : mock.dismissMiniWindow();
+  },
+
+  setMiniPinned(pinned: boolean): Promise<boolean> {
+    return isTauri
+      ? invoke<boolean>("set_mini_pinned", { pinned })
+      : mock.setMiniPinned(pinned);
+  },
+
+  quitApp(): Promise<void> {
+    return isTauri ? invoke<void>("quit_app") : mock.quitApp();
   },
 
   getRuntimeStats(): Promise<RuntimeStats> {

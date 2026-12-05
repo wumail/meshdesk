@@ -608,6 +608,7 @@ export class MockBackend {
   private lamport = 42;
   private seq = 0;
   private closeToLightweight = true;
+  private miniPinned = false;
 
   constructor() {
     this.state = seedState();
@@ -1636,12 +1637,14 @@ export class MockBackend {
     processRssMb: number;
     lightweightMode: boolean;
     closeToLightweight: boolean;
+    miniPinned: boolean;
     connectedPeers: number;
   }> {
     return {
-      processRssMb: 28.4,
-      lightweightMode: false,
+      processRssMb: 22.4,
+      lightweightMode: true,
       closeToLightweight: this.closeToLightweight,
+      miniPinned: this.miniPinned,
       connectedPeers: this.state.nodes.filter((n) => !n.is_local && n.status === "online").length,
     };
   }
@@ -1651,7 +1654,24 @@ export class MockBackend {
     return enabled;
   }
 
-  async enterLightweightMode(): Promise<void> {
+  async setMiniPinned(pinned: boolean): Promise<boolean> {
+    this.miniPinned = pinned;
+    return pinned;
+  }
+
+  async enterLightweightMode(_showMini = true): Promise<void> {
+    /* preview stub */
+  }
+
+  async openMainWindow(_target?: unknown): Promise<void> {
+    /* preview stub */
+  }
+
+  async dismissMiniWindow(): Promise<void> {
+    /* preview stub */
+  }
+
+  async quitApp(): Promise<void> {
     /* preview stub */
   }
 

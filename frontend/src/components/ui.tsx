@@ -120,31 +120,46 @@ const TOAST_ICON: Record<ToastKind, ReactNode> = {
   info: <Info size={15} className="text-blue-400" />,
 };
 
-export function ToastStack() {
+export function ToastStack({ compact = false }: { compact?: boolean }) {
   const { toasts, dismissToast } = useMesh();
-  if (toasts.length === 0) return null;
+  const visible = compact ? toasts.slice(-1) : toasts;
+  if (visible.length === 0) return null;
   return (
-    <div className="pointer-events-none fixed bottom-9 right-4 z-[120] flex w-[min(92vw,360px)] flex-col gap-2">
-      {toasts.map((toast) => (
+    <div
+      className={cn(
+        "pointer-events-none fixed z-[120] flex flex-col gap-2",
+        compact
+          ? "left-3 right-3 top-[48px]"
+          : "bottom-9 right-4 w-[min(92vw,360px)]",
+      )}
+    >
+      {visible.map((toast) => (
         <div
           key={toast.id}
           className={cn(
-            "toast pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3 py-2.5 shadow-2xl backdrop-blur-md",
+            "toast flex items-center gap-2 rounded-lg border shadow-2xl backdrop-blur-md",
+            compact
+              ? "pointer-events-none px-2.5 py-1.5"
+              : "pointer-events-auto items-start gap-2.5 px-3 py-2.5",
             toast.kind === "success" && "border-emerald-400/25 bg-[#111c19]/95",
             toast.kind === "error" && "border-red-400/25 bg-[#1d1215]/95",
             toast.kind === "info" && "border-white/12 bg-[#191d26]/95",
           )}
         >
-          <div className="mt-0.5 shrink-0">{TOAST_ICON[toast.kind]}</div>
-          <p className="flex-1 text-[12px] leading-relaxed text-slate-200">{toast.message}</p>
-          <button
-            type="button"
-            className="mt-0.5 text-[#7d8696] transition hover:text-slate-200"
-            onClick={() => dismissToast(toast.id)}
-            aria-label="关闭提示"
-          >
-            <X size={13} />
-          </button>
+          <div className={cn("shrink-0", !compact && "mt-0.5")}>{TOAST_ICON[toast.kind]}</div>
+          <p className={cn("flex-1 text-slate-200", compact ? "truncate text-[11px]" : "text-[12px] leading-relaxed")}>
+            {toast.message}
+          </p>
+          {!compact && (
+            <button
+              type="button"
+              className="mt-0.5 text-[#7d8696] transition hover:text-slate-200"
+              onClick={() => dismissToast(toast.id)}
+              aria-label="关闭提示"
+            >
+              <X size={13} />
+            </button>
+          )}
         </div>
       ))}
     </div>

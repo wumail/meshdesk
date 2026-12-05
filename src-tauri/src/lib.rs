@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meshdesk_core::telemetry::current_process_rss_mb;
 use meshdesk_core::{MeshRuntime, MeshRuntimeEvent, MeshStartOptions};
@@ -20,12 +20,16 @@ use meshdesk_proto::{
 };
 use serde::Serialize;
 use tauri::{
-    menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent,
+    menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, LogicalPosition, Manager, Rect, RunEvent, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, info, warn};
+
+const MINI_WIDTH: f64 = 356.0;
+const MINI_HEIGHT: f64 = 520.0;
 
 /// Shared application state managed by Tauri.
 pub struct DesktopState {
@@ -33,6 +37,9 @@ pub struct DesktopState {
     controller: Mutex<Option<KvmController>>,
     quitting: AtomicBool,
     close_to_lightweight: AtomicBool,
+    mini_pinned: AtomicBool,
+    mini_opened_at: Mutex<Option<Instant>>,
+    mini_closed_at: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -41,7 +48,16 @@ struct RuntimeStats {
     process_rss_mb: f64,
     lightweight_mode: bool,
     close_to_lightweight: bool,
+    mini_pinned: bool,
     connected_peers: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NavigatePayload {
+    view: Option<String>,
+    node_id: Option<String>,
+    action: Option<String>,
 }
 
 impl DesktopState {
@@ -348,8 +364,41 @@ async fn toggle_node_sshd(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn enter_lightweight_mode(app: AppHandle) -> Result<(), String> {
-    enter_lightweight_mode_internal(&app);
+fn enter_lightweight_mode(app: AppHandle, show_mini: Option<bool>) -> Result<(), String> {
+    enter_lightweight_mode_internal(&app, show_mini.unwrap_or(true));
+    Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn open_main_window(
+    app: AppHandle,
+    view: Option<String>,
+    node_id: Option<String>,
+    action: Option<String>,
+) -> Result<(), String> {
+    show_main_window_with_target(&app, view, node_id, action);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn dismiss_mini_window(app: AppHandle) -> Result<(), String> {
+    close_mini_window(&app);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn set_mini_pinned(state: State<'_, DesktopState>, pinned: bool) -> Result<bool, String> {
+    state.mini_pinned.store(pinned, Ordering::Relaxed);
+    Ok(pinned)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn quit_app(app: AppHandle) -> Result<(), String> {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.quitting.store(true, Ordering::Relaxed);
+        state.runtime.shutdown();
+    }
+    app.exit(0);
     Ok(())
 }
 
@@ -365,6 +414,7 @@ fn get_runtime_stats(state: State<'_, DesktopState>) -> Result<RuntimeStats, Str
         process_rss_mb: current_process_rss_mb(),
         lightweight_mode: state.runtime.is_lightweight_mode(),
         close_to_lightweight: state.close_to_lightweight.load(Ordering::Relaxed),
+        mini_pinned: state.mini_pinned.load(Ordering::Relaxed),
         connected_peers,
     })
 }
@@ -484,6 +534,7 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
                 });
             }
             emit_or_warn(app, "mesh:state", snapshot);
+            refresh_tray_menu(app);
         }
         MeshRuntimeEvent::Telemetry(telemetry) => {
             emit_or_warn(app, "mesh:telemetry", telemetry);
@@ -516,14 +567,17 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
         MeshRuntimeEvent::Focus {
             focused_node_id,
             kvm_enabled,
-        } => emit_or_warn(
-            app,
-            "mesh:focus",
-            FocusEvent {
-                focused_node_id,
-                kvm_enabled,
-            },
-        ),
+        } => {
+            emit_or_warn(
+                app,
+                "mesh:focus",
+                FocusEvent {
+                    focused_node_id,
+                    kvm_enabled,
+                },
+            );
+            refresh_tray_menu(app);
+        }
         MeshRuntimeEvent::RemoteInput(datagram) => {
             if let Some(state) = app.try_state::<DesktopState>() {
                 if let Some(controller) = state
@@ -542,7 +596,7 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
 }
 
 fn emit_or_warn<T: Serialize + Clone>(app: &AppHandle, name: &str, payload: T) {
-    if app.get_webview_window("main").is_none() {
+    if app.get_webview_window("main").is_none() && app.get_webview_window("mini").is_none() {
         return;
     }
     if let Err(error) = app.emit(name, payload) {
@@ -644,10 +698,96 @@ fn spawn_kvm_loop(app: AppHandle) {
 }
 
 // ---------------------------------------------------------------------------
-// System tray & lightweight background mode
+// System tray, Mini Control Center & lightweight background mode
 // ---------------------------------------------------------------------------
 
-fn enter_lightweight_mode_internal(app: &AppHandle) {
+fn compute_mini_position(app: &AppHandle, anchor: Option<Rect>) -> (f64, f64) {
+    let monitor = app.primary_monitor().ok().flatten();
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let (screen_x, screen_y, screen_w, screen_h) = if let Some(ref mon) = monitor {
+        let pos = mon.position().to_logical::<f64>(scale);
+        let size = mon.size().to_logical::<f64>(scale);
+        (pos.x, pos.y, size.width, size.height)
+    } else {
+        (0.0, 0.0, 1440.0, 900.0)
+    };
+
+    if let Some(rect) = anchor {
+        let pos = rect.position.to_logical::<f64>(scale);
+        let size = rect.size.to_logical::<f64>(scale);
+        let raw_x = pos.x + size.width / 2.0 - MINI_WIDTH / 2.0;
+        let x = raw_x.clamp(screen_x + 10.0, screen_x + screen_w - MINI_WIDTH - 10.0);
+        // Top menu bar on macOS vs bottom taskbar on Windows/Linux.
+        let on_top_bar = pos.y < screen_y + screen_h / 2.0;
+        let raw_y = if on_top_bar {
+            pos.y + size.height + 6.0
+        } else {
+            pos.y - MINI_HEIGHT - 8.0
+        };
+        let y = raw_y.clamp(screen_y + 28.0, screen_y + screen_h - MINI_HEIGHT - 12.0);
+        return (x, y);
+    }
+
+    let x = (screen_x + screen_w - MINI_WIDTH - 20.0).max(screen_x + 12.0);
+    let y = if cfg!(target_os = "macos") {
+        screen_y + 38.0
+    } else {
+        (screen_y + screen_h - MINI_HEIGHT - 56.0).max(screen_y + 24.0)
+    };
+    (x, y)
+}
+
+fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        *state
+            .mini_opened_at
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+    }
+    if let Some(window) = app.get_webview_window("mini") {
+        if let Some(rect) = anchor {
+            let (x, y) = compute_mini_position(app, Some(rect));
+            let _ = window.set_position(LogicalPosition::new(x, y));
+        }
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+
+    let (x, y) = compute_mini_position(app, anchor);
+    match WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("index.html?mode=mini".into()))
+        .title("MeshDesk 轻量控制台")
+        .inner_size(MINI_WIDTH, MINI_HEIGHT)
+        .position(x, y)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .build()
+    {
+        Ok(window) => {
+            let _ = window.set_position(LogicalPosition::new(x, y));
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        Err(error) => warn!(%error, "create mini control center webview failed"),
+    }
+}
+
+fn close_mini_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        *state
+            .mini_closed_at
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+    }
+    if let Some(window) = app.get_webview_window("mini") {
+        let _ = window.destroy();
+    }
+}
+
+fn enter_lightweight_mode_internal(app: &AppHandle, show_mini: bool) {
     if let Some(state) = app.try_state::<DesktopState>() {
         state.runtime.set_lightweight_mode(true);
     }
@@ -661,10 +801,41 @@ fn enter_lightweight_mode_internal(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("meshdesk-tray") {
         let _ = tray.set_tooltip(Some("MeshDesk · 后台轻量模式 (低内存运行中)"));
     }
-    info!("entered lightweight background mode (WebView released)");
+    if show_mini {
+        open_mini_window(app, None);
+    }
+    info!(show_mini, "entered lightweight background mode (main WebView released)");
 }
 
-fn show_main_window(app: &AppHandle) {
+fn build_target_url(
+    view: &Option<String>,
+    node_id: &Option<String>,
+    action: &Option<String>,
+) -> String {
+    let mut params = Vec::new();
+    if let Some(v) = view {
+        params.push(format!("view={v}"));
+    }
+    if let Some(n) = node_id {
+        params.push(format!("node={n}"));
+    }
+    if let Some(a) = action {
+        params.push(format!("action={a}"));
+    }
+    if params.is_empty() {
+        "index.html".to_string()
+    } else {
+        format!("index.html?{}", params.join("&"))
+    }
+}
+
+fn show_main_window_with_target(
+    app: &AppHandle,
+    view: Option<String>,
+    node_id: Option<String>,
+    action: Option<String>,
+) {
+    close_mini_window(app);
     if let Some(state) = app.try_state::<DesktopState>() {
         state.runtime.set_lightweight_mode(false);
     }
@@ -680,11 +851,24 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        if view.is_some() || node_id.is_some() || action.is_some() {
+            let _ = app.emit_to(
+                "main",
+                "mesh:navigate",
+                NavigatePayload {
+                    view,
+                    node_id,
+                    action,
+                },
+            );
+        }
         return;
     }
 
     if let Some(win_cfg) = app.config().app.windows.first() {
-        match WebviewWindowBuilder::from_config(app, win_cfg).and_then(|builder| builder.build()) {
+        let mut cfg = win_cfg.clone();
+        cfg.url = WebviewUrl::App(build_target_url(&view, &node_id, &action).into());
+        match WebviewWindowBuilder::from_config(app, &cfg).and_then(|builder| builder.build()) {
             Ok(window) => {
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -694,24 +878,211 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn show_main_window(app: &AppHandle) {
+    show_main_window_with_target(app, None, None, None);
+}
+
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let Some(state) = app.try_state::<DesktopState>() else {
+        let show = MenuItem::with_id(app, "show", "打开完整主界面", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", "彻底退出 MeshDesk", true, None::<&str>)?;
+        return Menu::with_items(app, &[&show, &quit]);
+    };
+
+    let snapshot = state.runtime.state_snapshot();
+    let online = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.status == PeerStatus::Online)
+        .count();
+    let focused_name = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.node_id == snapshot.focused_node_id)
+        .map(|node| node.name.as_str())
+        .unwrap_or("未聚焦");
+    let rss = current_process_rss_mb().round() as u64;
+    let status_text = if snapshot.kvm_enabled {
+        format!(
+            "● 在线 {}/{} · 焦点: {} · {} MB",
+            online,
+            snapshot.nodes.len(),
+            focused_name,
+            rss
+        )
+    } else {
+        format!(
+            "○ KVM 已暂停 · 在线 {}/{} · {} MB",
+            online,
+            snapshot.nodes.len(),
+            rss
+        )
+    };
+    let header = MenuItem::with_id(app, "status-info", status_text, false, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+
+    let mut node_items: Vec<CheckMenuItem<tauri::Wry>> = Vec::with_capacity(snapshot.nodes.len());
+    for node in &snapshot.nodes {
+        let slot = snapshot
+            .topology
+            .hotkey_slots
+            .iter()
+            .find(|(_, id)| *id == &node.node_id)
+            .map(|(slot, _)| format!("  [⌥{slot}]"))
+            .unwrap_or_default();
+        let meta = if node.is_local {
+            "本机".to_string()
+        } else if let Some(rtt) = node.rtt_ms {
+            format!("{:.1}ms", rtt)
+        } else {
+            "离线".to_string()
+        };
+        let label = format!("{} ({}){}", node.name, meta, slot);
+        let checked = node.node_id == snapshot.focused_node_id;
+        let enabled = node.status == PeerStatus::Online;
+        node_items.push(CheckMenuItem::with_id(
+            app,
+            format!("focus::{}", node.node_id),
+            label,
+            enabled,
+            checked,
+            None::<&str>,
+        )?);
+    }
+
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let toggle_kvm = CheckMenuItem::with_id(
+        app,
+        "toggle-kvm",
+        "开启键鼠跨屏 (KVM)",
+        true,
+        snapshot.kvm_enabled,
+        None::<&str>,
+    )?;
+
+    let local_clip = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.is_local)
+        .map(|node| node.clipboard_mode)
+        .unwrap_or(ClipboardSyncMode::Bidirectional);
+    let clip_bi = CheckMenuItem::with_id(
+        app,
+        "clip::bidirectional",
+        "剪贴板：双向同步",
+        true,
+        local_clip == ClipboardSyncMode::Bidirectional,
+        None::<&str>,
+    )?;
+    let clip_send = CheckMenuItem::with_id(
+        app,
+        "clip::send_only",
+        "剪贴板：仅发不收",
+        true,
+        local_clip == ClipboardSyncMode::SendOnly,
+        None::<&str>,
+    )?;
+    let clip_paused = CheckMenuItem::with_id(
+        app,
+        "clip::paused",
+        "剪贴板：已暂停",
+        true,
+        local_clip == ClipboardSyncMode::Paused,
+        None::<&str>,
+    )?;
+    let panic = MenuItem::with_id(app, "panic", "紧急释放控制 (Panic)", true, None::<&str>)?;
+
+    let sep3 = PredefinedMenuItem::separator(app)?;
+    let toggle_mini = MenuItem::with_id(app, "toggle-mini", "轻量控制台 (Mini)", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "打开完整主界面", true, None::<&str>)?;
+    let check_update = MenuItem::with_id(app, "check-update", "检查应用更新", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "彻底退出 MeshDesk", true, None::<&str>)?;
+
+    let mut refs: Vec<&dyn IsMenuItem<tauri::Wry>> = Vec::new();
+    refs.push(&header);
+    refs.push(&sep1);
+    for item in &node_items {
+        refs.push(item);
+    }
+    refs.push(&sep2);
+    refs.push(&toggle_kvm);
+    refs.push(&clip_bi);
+    refs.push(&clip_send);
+    refs.push(&clip_paused);
+    refs.push(&panic);
+    refs.push(&sep3);
+    refs.push(&toggle_mini);
+    refs.push(&show);
+    refs.push(&check_update);
+    refs.push(&quit);
+
+    Menu::with_items(app, &refs)
+}
+
+fn refresh_tray_menu(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id("meshdesk-tray") {
+        if let Ok(menu) = build_tray_menu(app) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
 fn handle_tray_menu(app: &AppHandle, id: &str) {
+    if let Some(node_id) = id.strip_prefix("focus::") {
+        if let Some(state) = app.try_state::<DesktopState>() {
+            let old_focus = state.runtime.state_snapshot().focused_node_id;
+            let events = state
+                .controller(|controller| {
+                    let _ = controller.focus_node(node_id);
+                    controller.take_outbound()
+                })
+                .unwrap_or_default();
+            let _ = state.runtime.focus_node(node_id);
+            send_events_to_old_peer(&state.runtime, &old_focus, events);
+            refresh_tray_menu(app);
+        }
+        return;
+    }
+
+    if let Some(mode_str) = id.strip_prefix("clip::") {
+        let mode = match mode_str {
+            "bidirectional" => ClipboardSyncMode::Bidirectional,
+            "send_only" => ClipboardSyncMode::SendOnly,
+            _ => ClipboardSyncMode::Paused,
+        };
+        if let Some(state) = app.try_state::<DesktopState>() {
+            let local_id = state.runtime.local_node_id();
+            let _ = state.runtime.set_clipboard_mode(&local_id, mode);
+            refresh_tray_menu(app);
+        }
+        return;
+    }
+
     match id {
+        "toggle-mini" => {
+            if app.get_webview_window("mini").is_some() {
+                close_mini_window(app);
+            } else {
+                open_mini_window(app, None);
+            }
+        }
         "show" => show_main_window(app),
-        "lightweight" => enter_lightweight_mode_internal(app),
+        "lightweight" => enter_lightweight_mode_internal(app, false),
         "toggle-kvm" => {
             if let Some(state) = app.try_state::<DesktopState>() {
                 let enabled = !state.runtime.state_snapshot().kvm_enabled;
                 let _ = apply_kvm_enabled(&state, enabled);
+                refresh_tray_menu(app);
             }
         }
         "panic" => {
             if let Some(state) = app.try_state::<DesktopState>() {
                 apply_panic_release(&state);
+                refresh_tray_menu(app);
             }
         }
         "check-update" => {
-            show_main_window(app);
-            let _ = app.emit("mesh:check-update", ());
+            show_main_window_with_target(app, None, None, Some("updates".to_string()));
         }
         "quit" => {
             if let Some(state) = app.try_state::<DesktopState>() {
@@ -725,49 +1096,52 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
-    let lightweight = MenuItem::with_id(
-        app,
-        "lightweight",
-        "进入后台轻量模式 (释放界面内存)",
-        true,
-        None::<&str>,
-    )?;
-    let toggle_kvm = MenuItem::with_id(
-        app,
-        "toggle-kvm",
-        "切换键鼠跨屏 (KVM)",
-        true,
-        None::<&str>,
-    )?;
-    let panic = MenuItem::with_id(
-        app,
-        "panic",
-        "紧急释放控制 (Panic)",
-        true,
-        None::<&str>,
-    )?;
-    let check_update = MenuItem::with_id(
-        app,
-        "check-update",
-        "检查应用更新",
-        true,
-        None::<&str>,
-    )?;
-    let quit = MenuItem::with_id(app, "quit", "彻底退出 MeshDesk", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[&show, &lightweight, &toggle_kvm, &panic, &check_update, &quit],
-    )?;
+    let handle = app.handle();
+    let menu = build_tray_menu(handle)?;
 
     let mut builder = TrayIconBuilder::with_id("meshdesk-tray")
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(false)
         .tooltip("MeshDesk")
-        .on_menu_event(|app, event| handle_tray_menu(app, event.id().as_ref()));
+        .on_menu_event(|app, event| handle_tray_menu(app, event.id().as_ref()))
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if app.get_webview_window("mini").is_some() {
+                    close_mini_window(app);
+                    return;
+                }
+                let recently_closed = app
+                    .try_state::<DesktopState>()
+                    .and_then(|state| {
+                        *state
+                            .mini_closed_at
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                    })
+                    .map(|closed| closed.elapsed() < Duration::from_millis(320))
+                    .unwrap_or(false);
+                if !recently_closed {
+                    open_mini_window(app, Some(rect));
+                }
+            }
+        });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .icon_templated(tauri::include_image!("icons/tray-template.png"))
+            .autosave_name("io.meshdesk.app.tray");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.icon(tauri::include_image!("icons/tray-color.png"));
     }
     builder.build(app)?;
     info!("system tray registered");
@@ -830,6 +1204,9 @@ pub fn run() {
                 controller: Mutex::new(controller),
                 quitting: AtomicBool::new(false),
                 close_to_lightweight: AtomicBool::new(true),
+                mini_pinned: AtomicBool::new(false),
+                mini_opened_at: Mutex::new(None),
+                mini_closed_at: Mutex::new(None),
             });
             spawn_runtime_forwarder(app.handle().clone(), runtime.subscribe());
             spawn_kvm_loop(app.handle().clone());
@@ -865,6 +1242,10 @@ pub fn run() {
             clear_audit_events,
             toggle_node_sshd,
             enter_lightweight_mode,
+            open_main_window,
+            dismiss_mini_window,
+            set_mini_pinned,
+            quit_app,
             get_runtime_stats,
             set_close_to_lightweight,
         ])
@@ -885,7 +1266,31 @@ pub fn run() {
                     .unwrap_or(false);
                 if should_hide {
                     api.prevent_close();
-                    enter_lightweight_mode_internal(app);
+                    enter_lightweight_mode_internal(app, false);
+                }
+            }
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Focused(false),
+                ..
+            } if label == "mini" => {
+                let should_close = app
+                    .try_state::<DesktopState>()
+                    .map(|state| {
+                        if state.mini_pinned.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        let grace_passed = state
+                            .mini_opened_at
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .map(|opened| opened.elapsed() > Duration::from_millis(350))
+                            .unwrap_or(true);
+                        grace_passed
+                    })
+                    .unwrap_or(false);
+                if should_close {
+                    close_mini_window(app);
                 }
             }
             RunEvent::ExitRequested { api, .. } => {

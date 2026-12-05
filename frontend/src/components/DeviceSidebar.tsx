@@ -1,9 +1,8 @@
-import { ShieldAlert, ShieldCheck, Wifi } from "lucide-react";
+import { Plus, ShieldAlert, ShieldCheck, SquareTerminal, Wifi } from "lucide-react";
 import type { DiscoveredPeer } from "../types/mesh";
-import { cn, pct } from "../lib/utils";
+import { cn, osLabel, pct } from "../lib/utils";
 import { useMesh } from "../store/MeshProvider";
 import { NodeGlyph } from "./NodeVisuals";
-import { StatusDot } from "./ui";
 
 export function DeviceSidebar({
   onOpenPairing,
@@ -24,123 +23,217 @@ export function DeviceSidebar({
       : local?.os === "windows"
         ? Boolean(local.is_elevated)
         : true;
-  const privilegeLabel = local?.os === "windows" ? "管理员权限" : "辅助功能";
+  const privilegeLabel = local?.os === "windows" ? "管理员权限" : "辅助功能权限";
 
   return (
-    <aside className="sidebar flex w-[216px] shrink-0 flex-col">
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-hairline px-2.5">
-        <span className="text-[11px] font-medium text-slate-300">设备节点</span>
-        <span className="mono text-[11px] text-slate-500">
-          {online}/{nodes.length}
-        </span>
+    <aside className="sidebar flex w-[252px] shrink-0 flex-col">
+      <div className="flex h-[36px] shrink-0 items-center justify-between border-b border-hairline px-3">
+        <div className="flex items-center gap-2">
+          <span className="text-[12px] font-semibold text-slate-200">设备节点</span>
+          <span className="native-badge h-[18px] px-1.5 text-[10.5px]">
+            {online}/{nodes.length}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="icon-btn h-6 w-6"
+          onClick={() => onOpenPairing()}
+          title="配对新设备"
+        >
+          <Plus size={13} />
+        </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-thin py-1">
+      <div className="min-h-0 flex-1 space-y-1 overflow-y-auto scroll-thin p-2">
         {nodes.map((node) => {
           const telemetry = snapshot.telemetry[node.node_id];
           const selected = node.node_id === selectedNodeId;
           const focused = snapshot.kvm_enabled && node.node_id === snapshot.focused_node_id;
-          const gpu = telemetry?.gpus?.length
-            ? Math.max(...telemetry.gpus.map((item) => item.util_pct))
+          const hasGpu = Boolean(telemetry?.gpus && telemetry.gpus.length > 0);
+          const gpuUtil = hasGpu
+            ? Math.max(...(telemetry?.gpus ?? []).map((item) => item.util_pct))
             : 0;
+          const ramPct = telemetry ? pct(telemetry.mem_used_mb, telemetry.mem_total_mb) : 0;
+          const cpuPct = telemetry?.cpu_pct ?? 0;
+
           return (
-            <button
+            <div
               key={node.node_id}
-              type="button"
+              role="button"
+              tabIndex={0}
               onClick={() => setSelectedNodeId(node.node_id)}
               onDoubleClick={() => onOpenTerminal(node.node_id)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  setSelectedNodeId(node.node_id);
+                }
+              }}
               title={`${node.name} · 双击打开终端`}
               className={cn(
-                "group relative flex w-full flex-col gap-1 px-2.5 py-1.5 text-left",
-                selected ? "bg-blue-500/[0.13]" : "hover:bg-white/[0.035]",
-                node.status === "isolated" && "opacity-80",
+                "group relative flex w-full flex-col gap-2 rounded-lg border px-2.5 py-2 text-left transition",
+                selected
+                  ? "border-blue-400/35 bg-blue-500/[0.12] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                  : focused
+                    ? "border-emerald-500/25 bg-emerald-500/[0.06] hover:bg-emerald-500/[0.09]"
+                    : "border-transparent bg-transparent hover:border-white/[0.06] hover:bg-white/[0.04]",
+                node.status === "isolated" && "opacity-75",
               )}
             >
-              <span
-                className={cn(
-                  "absolute bottom-1 left-0 top-1 w-[2px] rounded-r",
-                  focused ? "bg-emerald-500" : selected ? "bg-blue-500" : "bg-transparent",
-                )}
-              />
-              <span className="flex w-full items-center gap-1.5">
-                <NodeGlyph os={node.os} focused={focused} local={node.is_local} size="sm" />
-                <StatusDot status={node.status} />
-                <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-slate-200">
-                  {node.name}
-                </span>
-                {node.is_local ? (
-                  <span className="native-badge h-[15px] border-emerald-500/20 bg-emerald-500/10 px-1 text-[11px] text-emerald-300">
-                    本机
-                  </span>
-                ) : null}
-                <span className="mono shrink-0 text-[11px] text-slate-500">
-                  {node.is_local ? "0.0 ms" : node.rtt_ms != null ? `${node.rtt_ms.toFixed(1)} ms` : "—"}
-                </span>
-              </span>
-              <span className="flex w-full items-center gap-2 pl-[22px]">
-                <span className="flex flex-1 items-center gap-1">
-                  <span className="mono w-[18px] text-[11px] text-slate-600">CPU</span>
-                  <span className="meter h-[3px] flex-1">
+              <div className="flex w-full items-start gap-2.5">
+                <NodeGlyph
+                  os={node.os}
+                  focused={focused}
+                  local={node.is_local}
+                  status={node.status}
+                  size="md"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-1.5">
                     <span
                       className={cn(
-                        "meter-fill block",
-                        (telemetry?.cpu_pct ?? 0) > 82 ? "bg-red-500" : "bg-blue-500",
+                        "min-w-0 flex-1 truncate text-[12.5px] font-medium",
+                        selected ? "text-white" : "text-slate-200",
                       )}
-                      style={{ width: `${Math.max(0, Math.min(100, telemetry?.cpu_pct ?? 0))}%` }}
+                    >
+                      {node.name}
+                    </span>
+                    <span className="mono shrink-0 text-[10.5px] text-[#7d8696]">
+                      {node.is_local
+                        ? "local"
+                        : node.rtt_ms != null
+                          ? `${node.rtt_ms.toFixed(1)}ms`
+                          : "—"}
+                    </span>
+                  </div>
+
+                  <div className="mt-0.5 flex items-center justify-between gap-1">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {focused ? (
+                        <span className="inline-flex h-[18px] items-center rounded bg-emerald-500/15 px-1.5 text-[10.5px] font-medium text-emerald-300">
+                          KVM 焦点
+                        </span>
+                      ) : node.is_local ? (
+                        <span className="inline-flex h-[18px] items-center rounded bg-white/[0.07] px-1.5 text-[10.5px] text-slate-300">
+                          本机
+                        </span>
+                      ) : (
+                        <span className="truncate text-[11px] text-[#8f97a6]">
+                          {osLabel(node.os)} · {node.role === "headless" ? "无头" : `${node.displays.length} 屏`}
+                        </span>
+                      )}
+                    </div>
+
+                    {node.status === "online" ? (
+                      <button
+                        type="button"
+                        className="icon-btn h-5 w-5 opacity-0 transition group-hover:opacity-100"
+                        title={`在 ${node.name} 打开终端`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onOpenTerminal(node.node_id);
+                        }}
+                      >
+                        <SquareTerminal size={12} />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pl-[38px]">
+                <div className="min-w-0">
+                  <div className="mono flex items-center justify-between text-[10.5px] text-[#7d8696]">
+                    <span>CPU</span>
+                    <span className="text-[#a3aab8]">{telemetry ? `${cpuPct.toFixed(0)}%` : "—"}</span>
+                  </div>
+                  <div className="meter mt-1 h-[3px]">
+                    <div
+                      className={cn(
+                        "meter-fill",
+                        cpuPct > 82 ? "bg-red-500" : "bg-blue-500",
+                      )}
+                      style={{ width: `${Math.max(0, Math.min(100, cpuPct))}%` }}
                     />
-                  </span>
-                </span>
-                <span className="flex flex-1 items-center gap-1">
-                  <span className="mono w-[18px] text-[11px] text-slate-600">GPU</span>
-                  <span className="meter h-[3px] flex-1">
-                    <span
-                      className="meter-fill block bg-emerald-500"
-                      style={{ width: `${Math.max(0, Math.min(100, gpu))}%` }}
+                  </div>
+                </div>
+
+                <div className="min-w-0">
+                  <div className="mono flex items-center justify-between text-[10.5px] text-[#7d8696]">
+                    <span>{hasGpu ? "GPU" : "RAM"}</span>
+                    <span className="text-[#a3aab8]">
+                      {telemetry ? `${(hasGpu ? gpuUtil : ramPct).toFixed(0)}%` : "—"}
+                    </span>
+                  </div>
+                  <div className="meter mt-1 h-[3px]">
+                    <div
+                      className={cn(
+                        "meter-fill",
+                        hasGpu
+                          ? gpuUtil > 85
+                            ? "bg-red-500"
+                            : "bg-emerald-500"
+                          : "bg-cyan-500",
+                      )}
+                      style={{
+                        width: `${Math.max(0, Math.min(100, hasGpu ? gpuUtil : ramPct))}%`,
+                      }}
                     />
-                  </span>
-                </span>
-                {telemetry ? (
-                  <span className="mono w-[30px] shrink-0 text-right text-[11px] text-slate-600">
-                    {pct(telemetry.mem_used_mb, telemetry.mem_total_mb).toFixed(0)}%
-                  </span>
-                ) : null}
-              </span>
-            </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           );
         })}
       </div>
 
-      <div className="shrink-0 border-t border-hairline">
-        <div className="flex h-7 items-center gap-1.5 px-2.5">
-          {privilegeOk ? (
-            <ShieldCheck size={11} className="text-emerald-400" />
-          ) : (
-            <ShieldAlert size={11} className="text-amber-400" />
-          )}
-          <span className="text-[11px] text-slate-400">{privilegeLabel}</span>
-          <span className={cn("mono ml-auto text-[11px]", privilegeOk ? "text-emerald-400/80" : "text-amber-400/90")}>
+      <div className="shrink-0 border-t border-hairline bg-[#11141a]">
+        <div className="flex h-[34px] items-center justify-between gap-2 px-3">
+          <span className="flex items-center gap-1.5 text-[11.5px] text-[#a3aab8]">
+            {privilegeOk ? (
+              <ShieldCheck size={13} className="text-emerald-400" />
+            ) : (
+              <ShieldAlert size={13} className="text-amber-400" />
+            )}
+            <span>{privilegeLabel}</span>
+          </span>
+          <span
+            className={cn(
+              "native-badge h-[20px] px-1.5",
+              privilegeOk
+                ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                : "border-amber-500/25 bg-amber-500/10 text-amber-300",
+            )}
+          >
             {privilegeOk ? "已授权" : "待授权"}
           </span>
         </div>
 
         {snapshot.discovered.length > 0 ? (
-          <div className="border-t border-hairline px-2 py-1.5">
-            <div className="mb-1 flex items-center gap-1">
-              <Wifi size={9} className="text-blue-400" />
-              <span className="panel-label text-[11px]">发现 {snapshot.discovered.length}</span>
+          <div className="border-t border-hairline px-2.5 py-2">
+            <div className="mb-1.5 flex items-center justify-between px-0.5">
+              <span className="panel-label flex items-center gap-1.5">
+                <Wifi size={11} className="text-blue-400" />
+                局域网发现
+              </span>
+              <span className="mono text-[10.5px] text-[#7d8696]">
+                {snapshot.discovered.length} 台
+              </span>
             </div>
-            <div className="flex max-h-[54px] flex-col gap-0.5 overflow-y-auto scroll-thin">
+            <div className="flex max-h-[132px] flex-col gap-1 overflow-y-auto scroll-thin">
               {snapshot.discovered.map((peer) => (
                 <button
                   key={peer.node_id}
                   type="button"
                   onClick={() => onOpenPairing(peer)}
-                  title={`${peer.addr}:${peer.control_port} · 快速配对`}
-                  className="flex w-full items-center gap-1.5 rounded-[4px] px-1 py-0.5 text-left hover:bg-white/[0.05]"
+                  title={`${peer.addr}:${peer.control_port} · 点击配对`}
+                  className="flex w-full items-center gap-2 rounded-md border border-white/[0.06] bg-white/[0.025] px-2 py-1.5 text-left transition hover:border-blue-400/30 hover:bg-blue-500/[0.08]"
                 >
-                  <span className="h-1 w-1 shrink-0 rounded-full bg-blue-500" />
-                  <span className="min-w-0 flex-1 truncate text-[11px] text-slate-400">{peer.name}</span>
-                  <span className="mono shrink-0 text-[11px] text-slate-600">{peer.control_port}</span>
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-400" />
+                  <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-slate-200">
+                    {peer.name}
+                  </span>
+                  <span className="text-[11px] font-medium text-blue-300">+ 配对</span>
                 </button>
               ))}
             </div>

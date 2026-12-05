@@ -17,7 +17,7 @@ import {
   ToggleRight,
 } from "lucide-react";
 import { api } from "../lib/ipc";
-import { VIEWS, type ViewKey } from "../lib/views";
+import { VIEWS, isMacPlatform, type ViewKey } from "../lib/views";
 import { cn } from "../lib/utils";
 import { useMesh } from "../store/MeshProvider";
 import { NodeGlyph } from "./NodeVisuals";
@@ -35,6 +35,7 @@ interface CommandAction {
   section: string;
   label: string;
   detail: string;
+  shortcut?: string;
   keywords: string;
   icon: ReactNode;
   run: () => void;
@@ -57,6 +58,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const mac = isMacPlatform();
 
   useEffect(() => {
     if (!open) return;
@@ -67,15 +69,16 @@ export function CommandPalette({
   }, [open]);
 
   const actions = useMemo<CommandAction[]>(() => {
-    const list: CommandAction[] = VIEWS.map((item) => {
+    const list: CommandAction[] = VIEWS.map((item, idx) => {
       const Icon = VIEW_ICONS[item.key];
       return {
         id: `view-${item.key}`,
         section: "切换视图",
         label: `转到 ${item.label}`,
         detail: item.hint,
+        shortcut: mac ? `⌘${idx + 1}` : `Ctrl+${idx + 1}`,
         keywords: `${item.label} ${item.hint} ${item.shortcut} view`,
-        icon: <Icon size={13} />,
+        icon: <Icon size={14} className="text-blue-400" />,
         run: () => onSelectView(item.key),
       };
     });
@@ -83,13 +86,19 @@ export function CommandPalette({
     if (!snapshot) return list;
 
     for (const node of snapshot.nodes) {
+      const focused = node.node_id === snapshot.focused_node_id;
       list.push({
         id: `focus-${node.node_id}`,
         section: "KVM 焦点",
         label: `聚焦 ${node.name}`,
-        detail: `${node.addr} · ${node.status}`,
+        detail: `${node.addr} · ${focused ? "当前焦点" : node.status}`,
         keywords: `focus kvm ${node.name} ${node.addr}`,
-        icon: <Crosshair size={13} className={node.node_id === snapshot.focused_node_id ? "text-emerald-400" : "text-slate-400"} />,
+        icon: (
+          <Crosshair
+            size={14}
+            className={focused ? "text-emerald-400" : "text-[#8f97a6]"}
+          />
+        ),
         run: () => {
           setSelectedNodeId(node.node_id);
           void execute(() => api.focusNode(node.node_id), {
@@ -106,7 +115,7 @@ export function CommandPalette({
         label: `在 ${node.name} 打开终端`,
         detail: `${node.addr}:${node.control_port}`,
         keywords: `terminal pty shell ${node.name} ${node.addr}`,
-        icon: <NodeGlyph os={node.os} size="sm" />,
+        icon: <NodeGlyph os={node.os} size="sm" status={node.status} />,
         run: () => onOpenTerminal(node.node_id),
       });
     }
@@ -114,14 +123,14 @@ export function CommandPalette({
     list.push(
       {
         id: "toggle-kvm",
-        section: "操作",
-        label: snapshot.kvm_enabled ? "关闭 KVM" : "开启 KVM",
+        section: "系统操作",
+        label: snapshot.kvm_enabled ? "关闭 KVM 键鼠共享" : "开启 KVM 键鼠共享",
         detail: snapshot.kvm_enabled ? "当前已开启" : "当前已关闭",
         keywords: "toggle kvm switch 开关",
         icon: snapshot.kvm_enabled ? (
-          <ToggleRight size={14} className="text-emerald-400" />
+          <ToggleRight size={15} className="text-emerald-400" />
         ) : (
-          <ToggleLeft size={14} className="text-slate-400" />
+          <ToggleLeft size={15} className="text-[#8f97a6]" />
         ),
         run: () => {
           void execute(() => api.toggleKvmEnabled(!snapshot.kvm_enabled), {
@@ -131,9 +140,10 @@ export function CommandPalette({
       },
       {
         id: "panic",
-        section: "操作",
+        section: "系统操作",
         label: "触发 Panic 紧急释放",
-        detail: "Ctrl+Alt+Shift+Esc",
+        detail: "释放全部修饰键并停止 KVM",
+        shortcut: "⌃⌥⇧Esc",
         keywords: "panic release escape emergency 紧急释放",
         icon: <ShieldAlert size={14} className="text-red-400" />,
         run: () => {
@@ -144,17 +154,17 @@ export function CommandPalette({
       },
       {
         id: "pairing",
-        section: "操作",
-        label: "打开配对设备",
-        detail: "mDNS 发现 / 6 位配对码",
+        section: "系统操作",
+        label: "配对新设备",
+        detail: "mDNS 自动发现 / 6 位配对码",
         keywords: "pair join pairing 配对 设备",
-        icon: <Plus size={14} />,
+        icon: <Plus size={14} className="text-blue-400" />,
         run: onOpenPairing,
       },
     );
 
     return list;
-  }, [snapshot, execute, onOpenPairing, onOpenTerminal, onSelectView, setSelectedNodeId]);
+  }, [snapshot, execute, mac, onOpenPairing, onOpenTerminal, onSelectView, setSelectedNodeId]);
 
   const needle = query.trim().toLowerCase();
   const filtered = useMemo(
@@ -209,13 +219,13 @@ export function CommandPalette({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="cmdk-panel w-full max-w-[620px]" role="dialog" aria-modal="true" aria-label="命令面板">
-        <div className="flex h-[42px] items-center gap-2 border-b border-hairline px-3">
-          <Search size={14} className="shrink-0 text-slate-500" />
+      <div className="cmdk-panel w-full max-w-[600px]" role="dialog" aria-modal="true" aria-label="命令面板">
+        <div className="flex h-[48px] items-center gap-3 border-b border-hairline px-4">
+          <Search size={16} className="shrink-0 text-[#7d8696]" />
           <input
             ref={inputRef}
-            className="h-full min-w-0 flex-1 bg-transparent text-[12.5px] text-slate-100 outline-none placeholder:text-slate-600"
-            placeholder="搜索视图、节点、终端或操作…"
+            className="h-full min-w-0 flex-1 bg-transparent text-[13.5px] text-slate-100 outline-none placeholder:text-[#646c7b]"
+            placeholder="搜索视图、节点焦点、远程终端或操作…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
@@ -234,12 +244,12 @@ export function CommandPalette({
               }
             }}
           />
-          <span className="native-kbd h-[17px] min-w-[30px] px-1 text-[11px]">ESC</span>
+          <span className="native-kbd native-kbd-sm">ESC</span>
         </div>
 
-        <div className="max-h-[430px] overflow-y-auto scroll-thin p-1.5">
+        <div className="max-h-[420px] overflow-y-auto scroll-thin p-2">
           {filtered.length === 0 ? (
-            <p className="px-3 py-8 text-center text-[11px] text-slate-500">没有匹配的命令</p>
+            <p className="px-3 py-10 text-center text-[12px] text-[#7d8696]">没有匹配的命令</p>
           ) : (
             filtered.map((action, actionIndex) => {
               const showSection = action.section !== lastSection;
@@ -255,13 +265,16 @@ export function CommandPalette({
                     onClick={() => runAt(actionIndex)}
                     className={cn("cmdk-item w-full text-left", actionIndex === index && "cmdk-item-active")}
                   >
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-400">
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-white/[0.06] bg-white/[0.03]">
                       {action.icon}
                     </span>
-                    <span className="min-w-0 flex-1 truncate">{action.label}</span>
-                    <span className="mono max-w-[220px] shrink-0 truncate text-[11px] text-slate-500">
+                    <span className="min-w-0 flex-1 truncate font-medium">{action.label}</span>
+                    <span className="mono max-w-[200px] shrink-0 truncate text-[11px] text-[#7d8696]">
                       {action.detail}
                     </span>
+                    {action.shortcut ? (
+                      <span className="native-kbd native-kbd-sm ml-1 shrink-0">{action.shortcut}</span>
+                    ) : null}
                   </button>
                 </div>
               );
@@ -269,14 +282,14 @@ export function CommandPalette({
           )}
         </div>
 
-        <div className="flex h-7 items-center gap-3 border-t border-hairline bg-black/15 px-3 text-[11px] text-slate-600">
-          <span className="flex items-center gap-1">
-            <ArrowUp size={9} />
-            <ArrowDown size={9} />
-            导航
+        <div className="flex h-8 items-center gap-4 border-t border-hairline bg-black/25 px-4 text-[11px] text-[#7d8696]">
+          <span className="flex items-center gap-1.5">
+            <ArrowUp size={11} />
+            <ArrowDown size={11} />
+            选择
           </span>
-          <span className="flex items-center gap-1">
-            <CornerDownLeft size={9} />
+          <span className="flex items-center gap-1.5">
+            <CornerDownLeft size={11} />
             执行
           </span>
           <span className="ml-auto">Esc 关闭</span>

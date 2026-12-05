@@ -1,10 +1,10 @@
 import { Apple, Monitor, Server } from "lucide-react";
-import type { OsKind } from "../types/mesh";
+import type { OsKind, PeerStatus } from "../types/mesh";
 import { cn, osLabel } from "../lib/utils";
 
 export function OsIcon({
   os,
-  size = 13,
+  size = 14,
   className,
 }: {
   os: OsKind;
@@ -18,36 +18,72 @@ export function OsIcon({
 export function OsBadge({ os, className }: { os: OsKind; className?: string }) {
   return (
     <span className={cn("native-badge", className)}>
-      <OsIcon os={os} size={9} />
+      <OsIcon os={os} size={11} />
       {osLabel(os)}
     </span>
   );
 }
 
+const SIZE_BOX: Record<"sm" | "md" | "lg", string> = {
+  sm: "h-[22px] w-[22px] rounded-[6px]",
+  md: "h-7 w-7 rounded-[7px]",
+  lg: "h-[34px] w-[34px] rounded-[8px]",
+};
+
+const SIZE_ICON: Record<"sm" | "md" | "lg", number> = {
+  sm: 12,
+  md: 14,
+  lg: 17,
+};
+
 export function NodeGlyph({
   os,
   focused = false,
   local = false,
+  status,
   size = "md",
 }: {
   os: OsKind;
   focused?: boolean;
   local?: boolean;
-  size?: "sm" | "md";
+  status?: PeerStatus;
+  size?: "sm" | "md" | "lg";
 }) {
+  const dotColor = status
+    ? status === "online"
+      ? "bg-emerald-500"
+      : status === "isolated"
+        ? "bg-amber-500"
+        : status === "pairing"
+          ? "bg-blue-500"
+          : "bg-slate-500"
+    : local
+      ? "bg-emerald-500"
+      : null;
+
   return (
     <div
       className={cn(
-        "relative flex shrink-0 items-center justify-center rounded-[5px] border",
-        size === "md" ? "h-7 w-7" : "h-5 w-5",
+        "relative flex shrink-0 items-center justify-center border shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]",
+        SIZE_BOX[size],
         focused
-          ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-300"
-          : "border-white/10 bg-white/[0.035] text-slate-400",
+          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+          : os === "mac_os"
+            ? "border-white/12 bg-white/[0.05] text-slate-200"
+            : os === "windows"
+              ? "border-blue-400/20 bg-blue-500/[0.08] text-blue-200"
+              : "border-amber-400/20 bg-amber-500/[0.08] text-amber-200",
       )}
     >
-      <OsIcon os={os} size={size === "md" ? 13 : 10} />
-      {local ? (
-        <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full border border-[#151820] bg-emerald-500" />
+      <OsIcon os={os} size={SIZE_ICON[size]} />
+      {dotColor ? (
+        <span
+          className={cn(
+            "absolute -bottom-0.5 -right-0.5 rounded-full border-[1.5px] border-[#13161c]",
+            size === "sm" ? "h-2 w-2" : "h-2.5 w-2.5",
+            dotColor,
+          )}
+        />
       ) : null}
     </div>
   );

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import {
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,10 +11,10 @@ import {
   Loader2,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Play,
   Plus,
   Radio,
-  RefreshCw,
   Square,
   SquareTerminal,
   Trash2,
@@ -153,120 +154,127 @@ export function TerminalTasksPage({ terminalRequest }: DesktopPageProps) {
 
   return (
     <div className="flex h-full min-h-0 w-full overflow-hidden">
+      {/* Main Terminal Area */}
       <section className="flex min-w-0 flex-1 flex-col">
-        <div className="flex h-[34px] shrink-0 items-center gap-1 border-b border-hairline bg-sidebar px-1.5">
-          <div className="relative flex min-w-0 flex-1 items-center">
-            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scroll-thin">
-              {sessions.length === 0 ? (
-                <span className="mono px-2 text-[11px] uppercase tracking-[0.06em] text-slate-600">
-                  no active pty
-                </span>
-              ) : (
-                sessions.map((session) => {
-                  const node = nodes.find((candidate) => candidate.node_id === session.node_id);
-                  const isActive = session.session_id === activeId;
-                  return (
-                    <div
-                      key={session.session_id}
-                      role="tab"
-                      aria-selected={isActive}
-                      tabIndex={0}
-                      onClick={() => setActiveId(session.session_id)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") setActiveId(session.session_id);
+        {/* IDE Tab Bar */}
+        <div className="flex h-[38px] shrink-0 items-end gap-2 border-b border-hairline bg-sidebar px-2.5 pt-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scroll-thin">
+            {sessions.length === 0 ? (
+              <span className="mono pb-1.5 pl-1 text-[11px] uppercase tracking-[0.06em] text-[#727a8a]">
+                PTY IDLE
+              </span>
+            ) : (
+              sessions.map((session) => {
+                const node = nodes.find((candidate) => candidate.node_id === session.node_id);
+                const isActive = session.session_id === activeId;
+                return (
+                  <div
+                    key={session.session_id}
+                    role="tab"
+                    aria-selected={isActive}
+                    tabIndex={0}
+                    onClick={() => setActiveId(session.session_id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") setActiveId(session.session_id);
+                    }}
+                    className={cn(
+                      "group relative flex h-[31px] max-w-[230px] shrink-0 items-center gap-2 rounded-t-lg border border-b-0 px-2.5 transition",
+                      isActive
+                        ? "border-white/10 bg-[#0b0d11] text-white"
+                        : "border-transparent bg-transparent text-[#8f97a6] hover:bg-white/[0.04] hover:text-slate-200",
+                    )}
+                  >
+                    {isActive ? (
+                      <span className="absolute inset-x-2.5 top-0 h-[2px] rounded-b bg-blue-500" />
+                    ) : null}
+                    <NodeGlyph os={node?.os ?? "linux"} size="sm" status={session.alive ? "online" : "offline"} />
+                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium">
+                      {session.title}
+                    </span>
+                    <button
+                      type="button"
+                      className="rounded p-0.5 text-[#7d8696] opacity-60 hover:bg-white/10 hover:text-white group-hover:opacity-100"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void closeSession(session.session_id);
                       }}
-                      className={cn(
-                        "group flex h-[26px] max-w-[214px] shrink-0 items-center gap-1.5 rounded-[4px] border px-1.5",
-                        isActive
-                          ? "border-blue-400/30 bg-blue-500/[0.12]"
-                          : "border-transparent text-slate-500 hover:border-white/[0.07] hover:bg-white/[0.04]",
-                      )}
+                      aria-label="关闭终端"
                     >
-                      <NodeGlyph os={node?.os ?? "linux"} size="sm" />
-                      <span className={cn("min-w-0 truncate text-[11px]", isActive ? "text-blue-100" : "text-slate-400")}>
-                        {session.title}
-                      </span>
-                      <span
-                        className={cn("h-1.5 w-1.5 shrink-0 rounded-full", session.alive ? "bg-emerald-500" : "bg-red-500")}
-                      />
-                      <button
-                        type="button"
-                        className="rounded p-0.5 text-slate-600 opacity-60 hover:bg-white/[0.08] hover:text-slate-200 group-hover:opacity-100"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void closeSession(session.session_id);
-                        }}
-                        aria-label="关闭终端"
-                      >
-                        <X size={9} />
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
 
-            <div className="relative ml-1 shrink-0">
+          {/* Right Tab Controls */}
+          <div className="flex shrink-0 items-center gap-2.5 pb-1.5">
+            <div className="relative">
               <button
                 type="button"
                 className="native-btn native-btn-sm"
                 onClick={() => setNewMenuOpen((prev) => !prev)}
               >
-                <Plus size={10} />
-                新建终端
-                <ChevronDown size={9} />
+                <Plus size={12} className="text-blue-400" />
+                <span>新建终端</span>
+                <ChevronDown size={11} />
               </button>
               {newMenuOpen ? (
-                <div className="absolute left-0 top-[30px] z-30 w-[220px] overflow-hidden rounded-[5px] border border-white/12 bg-[#1b1f29] p-1 shadow-2xl">
+                <div className="floating-pill absolute right-0 top-[32px] z-30 w-[236px] overflow-hidden p-1.5">
                   {onlineNodes.length === 0 ? (
-                    <p className="px-2 py-2 text-[11px] text-slate-500">没有在线节点</p>
+                    <p className="px-2.5 py-2 text-[12px] text-[#7d8696]">没有在线节点</p>
                   ) : (
                     orderedOnlineNodes.map((node) => (
                       <button
                         key={node.node_id}
                         type="button"
-                        className="flex w-full items-center gap-2 rounded-[4px] px-2 py-1.5 text-left hover:bg-white/[0.06]"
+                        className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left transition hover:bg-white/[0.06]"
                         onClick={() => void openPtyForNode(node.node_id)}
                       >
-                        <NodeGlyph os={node.os} size="sm" />
-                        <span className="min-w-0 flex-1 truncate text-[11px] text-slate-300">{node.name}</span>
-                        <span className="mono text-[11px] text-slate-600">{osLabel(node.os)}</span>
-                        {openingNode === node.node_id ? <Loader2 size={9} className="spin text-blue-400" /> : null}
+                        <NodeGlyph os={node.os} size="sm" status={node.status} />
+                        <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-slate-200">
+                          {node.name}
+                        </span>
+                        <span className="mono text-[10.5px] text-[#7d8696]">{osLabel(node.os)}</span>
+                        {openingNode === node.node_id ? (
+                          <Loader2 size={12} className="spin text-blue-400" />
+                        ) : null}
                       </button>
                     ))
                   )}
                 </div>
               ) : null}
             </div>
-          </div>
 
-          <span className="native-badge h-[18px] max-w-[150px] shrink-0 px-1.5" title="终端目标节点">
-            目标 {selectedNode?.name ?? "—"}
-          </span>
-          <span className="mx-1 h-3.5 w-px bg-white/10" />
-          <div className="flex shrink-0 items-center gap-1.5">
-            <Radio size={10} className={broadcast ? "text-blue-400" : "text-slate-600"} />
-            <span className="text-[11px] text-slate-500">广播输入</span>
-            <Switch
-              checked={broadcast}
-              disabled={broadcastable.length === 0}
-              onChange={(next) => {
-                setBroadcast(next);
-                if (next) setBroadcastTargets(broadcastable.map((session) => session.session_id));
-              }}
-              label="广播输入"
-            />
-          </div>
-          <span className="mx-1 h-3.5 w-px bg-white/10" />
-          <div className="mono flex shrink-0 items-center gap-2 text-[11px] text-slate-600">
-            <span>{activeSession ? `${activeSession.cols}×${activeSession.rows}` : "pty idle"}</span>
-            <span>{activeSession?.shell ?? "—"}</span>
+            <span className="h-4 w-px bg-white/10" />
+
+            <div className="flex items-center gap-1.5">
+              <Radio size={12} className={broadcast ? "text-blue-400" : "text-[#727a8a]"} />
+              <span className="text-[11.5px] text-[#a3aab8]">广播</span>
+              <Switch
+                checked={broadcast}
+                disabled={broadcastable.length === 0}
+                onChange={(next) => {
+                  setBroadcast(next);
+                  if (next) setBroadcastTargets(broadcastable.map((session) => session.session_id));
+                }}
+                label="广播输入"
+              />
+            </div>
+
+            {activeSession ? (
+              <span className="native-badge hidden sm:inline-flex">
+                {activeSession.cols}×{activeSession.rows} · {activeSession.shell}
+              </span>
+            ) : null}
           </div>
         </div>
 
+        {/* Broadcast target bar */}
         {broadcast ? (
-          <div className="flex h-[24px] shrink-0 items-center gap-1 overflow-x-auto scroll-thin border-b border-hairline bg-[#111318] px-2">
-            <span className="panel-label mr-1 text-[11px]">目标</span>
+          <div className="flex h-[32px] shrink-0 items-center gap-1.5 overflow-x-auto scroll-thin border-b border-hairline bg-[#11141a] px-3">
+            <span className="panel-label mr-1">同步键入到</span>
             {broadcastable.map((session) => {
               const selected = broadcastTargets.includes(session.session_id);
               return (
@@ -281,10 +289,10 @@ export function TerminalTasksPage({ terminalRequest }: DesktopPageProps) {
                     )
                   }
                   className={cn(
-                    "rounded-[3px] border px-1.5 py-0.5 font-mono text-[11px]",
+                    "rounded-md border px-2 py-0.5 font-mono text-[11px] transition",
                     selected
-                      ? "border-blue-400/35 bg-blue-500/15 text-blue-200"
-                      : "border-white/10 bg-black/20 text-slate-600",
+                      ? "border-blue-400/45 bg-blue-500/20 text-blue-100"
+                      : "border-white/10 bg-[#0d0f13] text-[#7d8696] hover:text-slate-200",
                   )}
                 >
                   {session.title}
@@ -294,20 +302,44 @@ export function TerminalTasksPage({ terminalRequest }: DesktopPageProps) {
           </div>
         ) : null}
 
+        {/* Terminal Viewport or One-Click Launch Grid */}
         <div className="terminal-shell relative min-h-0 flex-1">
           {sessions.length === 0 ? (
-            <div className="flex h-full items-center justify-center">
-              <EmptyState
-                icon={<SquareTerminal size={20} />}
-                title="还没有打开的远程终端"
-                description="从上方下拉选择一个在线节点，或双击左侧设备节点打开 PTY。"
-                action={
-                  <button type="button" className="native-btn native-btn-primary" onClick={() => setNewMenuOpen(true)}>
-                    <Plus size={11} />
-                    新建终端
+            <div className="flex h-full flex-col items-center justify-center p-6">
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-[#171b23] text-blue-400">
+                <SquareTerminal size={22} />
+              </div>
+              <h3 className="text-[14px] font-semibold text-slate-200">打开任意设备的远程交互终端</h3>
+              <p className="mt-1 text-[12px] text-[#7d8696]">
+                点击下方在线节点立即连接 PTY，或打开多标签开启广播同步输入。
+              </p>
+
+              <div className="mt-5 grid w-full max-w-[540px] gap-2 sm:grid-cols-2">
+                {orderedOnlineNodes.map((node) => (
+                  <button
+                    key={node.node_id}
+                    type="button"
+                    onClick={() => void openPtyForNode(node.node_id)}
+                    className="group flex items-center gap-3 rounded-xl border border-white/[0.08] bg-[#141820] px-3.5 py-3 text-left transition hover:border-blue-400/40 hover:bg-[#191f2a]"
+                  >
+                    <NodeGlyph os={node.os} size="md" status={node.status} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[12.5px] font-medium text-slate-100">{node.name}</p>
+                      <p className="mono text-[11px] text-[#7d8696]">
+                        {node.addr} · {osLabel(node.os)}
+                      </p>
+                    </div>
+                    {openingNode === node.node_id ? (
+                      <Loader2 size={14} className="spin text-blue-400" />
+                    ) : (
+                      <ArrowRight
+                        size={14}
+                        className="text-[#727a8a] transition group-hover:translate-x-0.5 group-hover:text-blue-300"
+                      />
+                    )}
                   </button>
-                }
-              />
+                ))}
+              </div>
             </div>
           ) : (
             sessions.map((session) => (
@@ -322,191 +354,233 @@ export function TerminalTasksPage({ terminalRequest }: DesktopPageProps) {
         </div>
       </section>
 
+      {/* Right Generic Custom Tasks Drawer */}
       <aside
         className={cn(
-          "flex shrink-0 flex-col border-l border-hairline bg-sidebar",
-          drawerCollapsed ? "w-[34px]" : "w-[264px]",
+          "flex shrink-0 flex-col border-l border-hairline bg-sidebar transition-all duration-150",
+          drawerCollapsed ? "w-[42px]" : "w-[292px]",
         )}
       >
         {drawerCollapsed ? (
-          <div className="flex h-full flex-col items-center gap-2 py-2">
-            <button type="button" className="icon-btn" onClick={() => setDrawerCollapsed(false)} title="展开任务">
-              <PanelRightOpen size={13} />
+          <div className="flex h-full flex-col items-center gap-2.5 py-2.5">
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setDrawerCollapsed(false)}
+              title="展开任务面板"
+            >
+              <PanelRightOpen size={15} />
             </button>
-            <span className="mono text-[11px] text-slate-600">{runningTasks}</span>
-            <button type="button" className="icon-btn" onClick={() => setTaskModal({ open: true, task: null })} title="新建任务">
-              <Plus size={12} />
+            <span className="native-badge px-1.5">{runningTasks}</span>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setTaskModal({ open: true, task: null })}
+              title="新建通用任务"
+            >
+              <Plus size={14} />
             </button>
           </div>
         ) : (
           <>
             <div className="pane-head">
-              <span className="font-medium">任务</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[12.5px] font-semibold text-slate-200">通用任务</span>
+                {runningTasks > 0 ? (
+                  <span className="native-badge border-emerald-500/30 bg-emerald-500/12 text-emerald-300">
+                    {runningTasks} 运行中
+                  </span>
+                ) : null}
+              </div>
               <div className="flex items-center gap-1">
-                <button type="button" className="native-btn native-btn-xs" onClick={() => setTaskModal({ open: true, task: null })}>
-                  <Plus size={9} />
-                  新建任务
+                <button
+                  type="button"
+                  className="native-btn native-btn-xs"
+                  onClick={() => setTaskModal({ open: true, task: null })}
+                >
+                  <Plus size={11} />
+                  <span>新建</span>
                 </button>
                 <button
                   type="button"
                   className="icon-btn"
                   onClick={() => setDrawerCollapsed(true)}
-                  title="折叠任务面板"
+                  title="折叠面板"
                 >
-                  <PanelRightClose size={12} />
+                  <PanelRightClose size={14} />
                 </button>
               </div>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-y-auto scroll-thin p-1.5">
+            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto scroll-thin p-2.5">
               {snapshot.custom_tasks.length === 0 ? (
                 <EmptyState
-                  icon={<Play size={18} />}
-                  title="尚未配置任务"
-                  description="自由填写名称、节点、工作目录、命令与监听端口。"
+                  icon={<Play size={17} />}
+                  title="尚未配置自定义任务"
+                  description="可自由指定节点、工作目录、任意启动命令与监听端口。"
                   compact
                   action={
-                    <button type="button" className="native-btn native-btn-xs" onClick={() => setTaskModal({ open: true, task: null })}>
-                      <Plus size={9} />
-                      配置第一个任务
+                    <button
+                      type="button"
+                      className="native-btn native-btn-sm native-btn-primary"
+                      onClick={() => setTaskModal({ open: true, task: null })}
+                    >
+                      <Plus size={12} />
+                      <span>配置第一个任务</span>
                     </button>
                   }
                 />
               ) : (
-                <div className="space-y-1">
-                  {snapshot.custom_tasks.map((task) => {
-                    const node = nodes.find((candidate) => candidate.node_id === task.node_id);
-                    const status: CustomTaskStatus = snapshot.task_statuses[task.id] ?? {
-                      task_id: task.id,
-                      running: false,
-                      pid: null,
-                      port_open: null,
-                      last_exit_code: null,
-                      recent_output: "",
-                    };
-                    const expanded = expandedTasks.has(task.id);
-                    return (
-                      <article
-                        key={task.id}
-                        className={cn(
-                          "rounded-[4px] border",
-                          status.running ? "border-emerald-500/20 bg-emerald-500/[0.04]" : "border-white/[0.07] bg-white/[0.015]",
-                        )}
-                      >
-                        <div className="flex items-center gap-1.5 px-2 py-1.5">
-                          <span
-                            className={cn(
-                              "flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px]",
-                              status.running ? "text-emerald-400" : "text-slate-600",
-                            )}
-                          >
-                            {status.running ? <Loader2 size={10} className="spin" /> : <Square size={8} />}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1">
-                              <span className="truncate text-[11px] font-medium text-slate-300">{task.name}</span>
-                              {status.running ? (
-                                <span className="native-badge h-[13px] border-emerald-500/25 bg-emerald-500/10 px-1 text-[11px] text-emerald-300">
-                                  RUN
-                                </span>
-                              ) : null}
-                            </div>
-                            <div className="mono mt-0.5 flex items-center gap-1 text-[11px] text-slate-600">
-                              <span className="truncate">{node?.name ?? task.node_id}</span>
-                              <span>pid {status.pid ?? "—"}</span>
-                              {task.watch_port ? (
-                                <span className={status.port_open ? "text-emerald-400" : "text-slate-600"}>
-                                  :{task.watch_port}
-                                </span>
-                              ) : null}
-                            </div>
+                snapshot.custom_tasks.map((task) => {
+                  const node = nodes.find((candidate) => candidate.node_id === task.node_id);
+                  const status: CustomTaskStatus = snapshot.task_statuses[task.id] ?? {
+                    task_id: task.id,
+                    running: false,
+                    pid: null,
+                    port_open: null,
+                    last_exit_code: null,
+                    recent_output: "",
+                  };
+                  const expanded = expandedTasks.has(task.id);
+                  return (
+                    <article
+                      key={task.id}
+                      className={cn(
+                        "rounded-lg border transition",
+                        status.running
+                          ? "border-emerald-500/30 bg-emerald-500/[0.06]"
+                          : "border-white/[0.075] bg-[#171b23]",
+                      )}
+                    >
+                      <div className="flex items-center gap-2 px-2.5 py-2">
+                        <span
+                          className={cn(
+                            "flex h-6 w-6 shrink-0 items-center justify-center rounded-md border",
+                            status.running
+                              ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                              : "border-white/10 bg-[#0d0f13] text-[#727a8a]",
+                          )}
+                        >
+                          {status.running ? (
+                            <Loader2 size={12} className="spin" />
+                          ) : (
+                            <Square size={10} />
+                          )}
+                        </span>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[12px] font-semibold text-slate-100">
+                              {task.name}
+                            </span>
                           </div>
+                          <div className="mono mt-0.5 flex items-center gap-1.5 text-[10.5px] text-[#7d8696]">
+                            <span className="truncate">{node?.name ?? task.node_id}</span>
+                            {status.pid != null ? <span>pid {status.pid}</span> : null}
+                            {task.watch_port ? (
+                              <span
+                                className={
+                                  status.port_open
+                                    ? "font-medium text-emerald-300"
+                                    : "text-[#7d8696]"
+                                }
+                              >
+                                :{task.watch_port}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-0.5">
                           {status.running ? (
                             <button
                               type="button"
-                              className="icon-btn h-5 w-5 hover:text-red-300"
+                              className="icon-btn h-6 w-6 hover:text-red-300"
                               onClick={() =>
                                 void execute(() => api.stopCustomTask(task.id), {
                                   success: `任务已停止：${task.name}`,
                                 })
                               }
-                              title="停止"
+                              title="停止任务"
                             >
-                              <Square size={9} />
+                              <Square size={11} />
                             </button>
                           ) : (
                             <button
                               type="button"
-                              className="icon-btn h-5 w-5 hover:text-emerald-300"
+                              className="icon-btn h-6 w-6 hover:text-emerald-300"
                               onClick={() =>
                                 void execute(() => api.runCustomTask(task.id), {
                                   success: `任务已启动：${task.name}`,
                                 })
                               }
-                              title="运行"
+                              title="运行任务"
                             >
-                              <Play size={9} />
+                              <Play size={12} />
                             </button>
                           )}
                           <button
                             type="button"
-                            className="icon-btn h-5 w-5"
+                            className="icon-btn h-6 w-6"
                             onClick={() => toggleTaskExpanded(task.id)}
-                            title="展开输出"
+                            title={expanded ? "收起详情" : "查看输出"}
                           >
-                            {expanded ? <ChevronUp size={9} /> : <ChevronRight size={9} />}
+                            {expanded ? <ChevronUp size={13} /> : <ChevronRight size={13} />}
                           </button>
                         </div>
+                      </div>
 
-                        {expanded ? (
-                          <div className="border-t border-white/[0.05] px-2 py-1.5">
-                            <div className="mono flex items-center gap-1 text-[11px] text-slate-600">
-                              <FolderOpen size={8} />
-                              <span className="truncate">{task.cwd}</span>
-                            </div>
-                            <pre className="mt-1 whitespace-pre-wrap break-words rounded-[3px] border border-white/[0.04] bg-[#0b0d11] px-1.5 py-1 font-mono text-[11px] leading-relaxed text-slate-500">
-                              $ {task.command}
-                            </pre>
-                            <div className="mt-1 flex items-center justify-between">
-                              <span className="mono text-[11px] text-slate-600">exit {status.last_exit_code ?? "—"}</span>
-                              <div className="flex items-center gap-0.5">
-                                <button
-                                  type="button"
-                                  className="icon-btn h-4 w-4"
-                                  onClick={() => setTaskModal({ open: true, task })}
-                                  title="编辑任务"
-                                >
-                                  <ChevronRight size={8} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon-btn h-4 w-4 hover:text-red-300"
-                                  onClick={() => {
-                                    if (!window.confirm(`删除任务「${task.name}」？`)) return;
-                                    void execute(() => api.deleteCustomTask(task.id), {
-                                      success: `已删除任务 ${task.name}`,
-                                    });
-                                  }}
-                                  title="删除任务"
-                                >
-                                  <Trash2 size={8} />
-                                </button>
-                              </div>
-                            </div>
-                            <pre className="mt-1 max-h-[120px] overflow-y-auto scroll-thin whitespace-pre-wrap break-words rounded-[3px] border border-white/[0.04] bg-[#0b0d11] px-1.5 py-1 font-mono text-[11px] leading-relaxed text-slate-500">
-                              {status.recent_output || "[meshdesk] no output yet"}
-                            </pre>
+                      {expanded ? (
+                        <div className="space-y-2 border-t border-white/[0.06] bg-[#101319] px-2.5 py-2">
+                          <div className="mono flex items-center gap-1.5 text-[11px] text-[#8f97a6]">
+                            <FolderOpen size={11} className="shrink-0 text-[#727a8a]" />
+                            <span className="truncate">{task.cwd}</span>
                           </div>
-                        ) : null}
-                      </article>
-                    );
-                  })}
-                </div>
+                          <pre className="whitespace-pre-wrap break-words rounded-md border border-white/[0.06] bg-[#0b0d11] px-2 py-1.5 font-mono text-[11px] leading-relaxed text-slate-300">
+                            $ {task.command}
+                          </pre>
+                          <div className="flex items-center justify-between">
+                            <span className="mono text-[10.5px] text-[#7d8696]">
+                              exit {status.last_exit_code ?? "—"}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                className="icon-btn h-6 w-6"
+                                onClick={() => setTaskModal({ open: true, task })}
+                                title="编辑任务"
+                              >
+                                <Pencil size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn h-6 w-6 hover:text-red-300"
+                                onClick={() => {
+                                  if (!window.confirm(`删除任务「${task.name}」？`)) return;
+                                  void execute(() => api.deleteCustomTask(task.id), {
+                                    success: `已删除任务 ${task.name}`,
+                                  });
+                                }}
+                                title="删除任务"
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                          </div>
+                          <pre className="max-h-[140px] overflow-y-auto scroll-thin whitespace-pre-wrap break-words rounded-md border border-white/[0.06] bg-[#0b0d11] px-2 py-1.5 font-mono text-[11px] leading-relaxed text-[#a3aab8]">
+                            {status.recent_output || "[meshdesk] 等待日志输出…"}
+                          </pre>
+                        </div>
+                      ) : null}
+                    </article>
+                  );
+                })
               )}
             </div>
-            <div className="mono flex h-6 shrink-0 items-center justify-between border-t border-hairline px-2 text-[11px] text-slate-600">
-              <span>{snapshot.custom_tasks.length} tasks</span>
-              <span>{runningTasks} running</span>
+
+            <div className="mono flex h-7 shrink-0 items-center justify-between border-t border-hairline bg-[#11141a] px-3 text-[11px] text-[#7d8696]">
+              <span>{snapshot.custom_tasks.length} 个任务</span>
+              <span>{runningTasks} 运行中</span>
             </div>
           </>
         )}
@@ -559,8 +633,8 @@ function TerminalPane({
 
     const term = new Terminal({
       fontFamily: '"SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-      fontSize: 12,
-      lineHeight: 1.3,
+      fontSize: 12.5,
+      lineHeight: 1.38,
       cursorBlink: true,
       cursorStyle: "bar",
       scrollback: 10_000,
@@ -568,12 +642,12 @@ function TerminalPane({
       convertEol: false,
       macOptionIsMeta: true,
       theme: {
-        background: "#0c0e12",
-        foreground: "#d7dbe3",
-        cursor: "#3b82f6",
-        cursorAccent: "#0c0e12",
-        selectionBackground: "rgba(59, 130, 246, 0.32)",
-        black: "#0f1116",
+        background: "#0b0d11",
+        foreground: "#e4e8f0",
+        cursor: "#60a5fa",
+        cursorAccent: "#0b0d11",
+        selectionBackground: "rgba(59, 130, 246, 0.34)",
+        black: "#111318",
         red: "#ef4444",
         green: "#10b981",
         yellow: "#f59e0b",
@@ -581,7 +655,7 @@ function TerminalPane({
         magenta: "#a855f7",
         cyan: "#06b6d4",
         white: "#e5e7ec",
-        brightBlack: "#626775",
+        brightBlack: "#727a8a",
         brightRed: "#f87171",
         brightGreen: "#34d399",
         brightYellow: "#fbbf24",
@@ -636,7 +710,9 @@ function TerminalPane({
       .onEvent<PtyExitPayload>("mesh:pty-exit", (payload) => {
         if (payload.session_id !== session.session_id || exitWritten.current) return;
         exitWritten.current = true;
-        term.write(`\r\n\x1b[38;5;244m[meshdesk] process exited with code ${payload.exit_code ?? "—"}\x1b[0m\r\n`);
+        term.write(
+          `\r\n\x1b[38;5;244m[meshdesk] process exited with code ${payload.exit_code ?? "—"}\x1b[0m\r\n`,
+        );
       })
       .then((unlisten) => {
         if (disposed) unlisten();
@@ -742,31 +818,45 @@ function TaskModal({
     <Modal
       open
       onClose={onClose}
-      title={initial ? "编辑任务" : "新建任务"}
-      subtitle="任务字段完全通用：名称、节点、目录、命令与监听端口自由填写。"
-      icon={<Play size={13} />}
+      title={initial ? "编辑通用任务" : "新建通用任务"}
+      subtitle="在任意 Mesh 节点上运行与守护命令，并可选检测端口是否处于监听状态。"
+      icon={<Play size={15} className="text-blue-400" />}
       width="max-w-lg"
       footer={
         <>
           <button type="button" className="native-btn" onClick={onClose}>
             取消
           </button>
-          <button type="button" className="native-btn native-btn-primary" disabled={saving} onClick={() => void submit()}>
-            {saving ? <Loader2 size={11} className="spin" /> : <Check size={11} />}
-            保存任务
+          <button
+            type="button"
+            className="native-btn native-btn-primary"
+            disabled={saving}
+            onClick={() => void submit()}
+          >
+            {saving ? <Loader2 size={12} className="spin" /> : <Check size={12} />}
+            <span>保存任务</span>
           </button>
         </>
       }
     >
-      <div className="space-y-2.5">
+      <div className="space-y-3">
         <label className="block">
-          <span className="panel-label mb-1 block">任务名称</span>
-          <input className="native-input" placeholder="任务名称" value={name} onChange={(event) => setName(event.target.value)} />
+          <span className="panel-label mb-1.5 block">任务名称</span>
+          <input
+            className="native-input"
+            placeholder="例如：API Dev Server"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
         </label>
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2.5">
           <label className="block">
-            <span className="panel-label mb-1 block">目标节点</span>
-            <select className="native-select" value={nodeId} onChange={(event) => setNodeId(event.target.value)}>
+            <span className="panel-label mb-1.5 block">目标节点</span>
+            <select
+              className="native-select"
+              value={nodeId}
+              onChange={(event) => setNodeId(event.target.value)}
+            >
               {nodes.map((node) => (
                 <option key={node.node_id} value={node.node_id}>
                   {node.name} · {osLabel(node.os)}
@@ -775,32 +865,34 @@ function TaskModal({
             </select>
           </label>
           <label className="block">
-            <span className="panel-label mb-1 block">监听端口</span>
+            <span className="panel-label mb-1.5 block">监听端口（可选）</span>
             <input
               className="native-input mono"
-              placeholder="可选"
+              placeholder="8080"
               value={watchPort}
               onChange={(event) => setWatchPort(event.target.value.replace(/[^\d]/g, ""))}
             />
           </label>
         </div>
         <label className="block">
-          <span className="panel-label mb-1 block">工作目录</span>
-          <input className="native-input mono" placeholder="~/work" value={cwd} onChange={(event) => setCwd(event.target.value)} />
+          <span className="panel-label mb-1.5 block">工作目录</span>
+          <input
+            className="native-input mono"
+            placeholder="~/projects/service"
+            value={cwd}
+            onChange={(event) => setCwd(event.target.value)}
+          />
         </label>
         <label className="block">
-          <span className="panel-label mb-1 block">命令</span>
+          <span className="panel-label mb-1.5 block">执行命令</span>
           <textarea
-            className="native-input mono min-h-[80px]"
-            placeholder="command --flag"
+            className="native-input mono min-h-[84px]"
+            placeholder="python -m uvicorn main:app --host 0.0.0.0 --port 8080"
             value={command}
             onChange={(event) => setCommand(event.target.value)}
           />
         </label>
-        {error ? <p className="text-[11px] text-red-300">{error}</p> : null}
-        <div className="surface-flat mono px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-600">
-          saveCustomTask · runCustomTask · stopCustomTask
-        </div>
+        {error ? <p className="text-[12px] text-red-300">{error}</p> : null}
       </div>
     </Modal>
   );

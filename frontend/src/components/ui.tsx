@@ -73,29 +73,34 @@ export function Modal({
 
   return createPortal(
     <div
-      className="overlay flex items-start justify-center overflow-y-auto p-6 pt-[12vh]"
+      className="overlay flex items-start justify-center overflow-y-auto p-6 pt-[10vh]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className={cn("native-sheet relative w-full overflow-hidden", width)} role="dialog" aria-modal="true" aria-label={title}>
-        <div className="flex items-start gap-3 border-b border-hairline px-4 py-3">
+      <div
+        className={cn("native-sheet relative w-full overflow-hidden", width)}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+      >
+        <div className="flex items-start gap-3 border-b border-hairline px-5 py-4">
           {icon ? (
-            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-hairline bg-white/[0.04] text-slate-300">
+            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.05] text-slate-200">
               {icon}
             </div>
           ) : null}
           <div className="min-w-0 flex-1">
-            <h2 className="text-[13px] font-semibold text-slate-100">{title}</h2>
-            {subtitle ? <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">{subtitle}</p> : null}
+            <h2 className="text-[14px] font-semibold text-slate-100">{title}</h2>
+            {subtitle ? <p className="mt-0.5 text-[12px] leading-relaxed text-[#8f97a6]">{subtitle}</p> : null}
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
-            <X size={13} />
+            <X size={15} />
           </button>
         </div>
-        <div className="max-h-[68vh] overflow-y-auto scroll-thin px-4 py-3">{children}</div>
+        <div className="max-h-[70vh] overflow-y-auto scroll-thin px-5 py-4">{children}</div>
         {footer ? (
-          <div className="flex items-center justify-end gap-2 border-t border-hairline bg-black/15 px-4 py-2.5">
+          <div className="flex items-center justify-end gap-2 border-t border-hairline bg-black/20 px-5 py-3">
             {footer}
           </div>
         ) : null}
@@ -110,35 +115,35 @@ export function Modal({
 // ---------------------------------------------------------------------------
 
 const TOAST_ICON: Record<ToastKind, ReactNode> = {
-  success: <CheckCircle2 size={13} className="text-emerald-400" />,
-  error: <XCircle size={13} className="text-red-400" />,
-  info: <Info size={13} className="text-blue-400" />,
+  success: <CheckCircle2 size={15} className="text-emerald-400" />,
+  error: <XCircle size={15} className="text-red-400" />,
+  info: <Info size={15} className="text-blue-400" />,
 };
 
 export function ToastStack() {
   const { toasts, dismissToast } = useMesh();
   if (toasts.length === 0) return null;
   return (
-    <div className="pointer-events-none fixed bottom-8 right-3 z-[120] flex w-[min(92vw,340px)] flex-col gap-1.5">
+    <div className="pointer-events-none fixed bottom-9 right-4 z-[120] flex w-[min(92vw,360px)] flex-col gap-2">
       {toasts.map((toast) => (
         <div
           key={toast.id}
           className={cn(
-            "toast pointer-events-auto flex items-start gap-2 rounded-md border px-2.5 py-2 shadow-2xl",
-            toast.kind === "success" && "border-emerald-400/25 bg-[#111a18]",
-            toast.kind === "error" && "border-red-400/25 bg-[#1a1113]",
-            toast.kind === "info" && "border-white/10 bg-[#1b1f29]",
+            "toast pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3 py-2.5 shadow-2xl backdrop-blur-md",
+            toast.kind === "success" && "border-emerald-400/25 bg-[#111c19]/95",
+            toast.kind === "error" && "border-red-400/25 bg-[#1d1215]/95",
+            toast.kind === "info" && "border-white/12 bg-[#191d26]/95",
           )}
         >
-          <div className="mt-0.5">{TOAST_ICON[toast.kind]}</div>
-          <p className="flex-1 text-[11px] leading-relaxed text-slate-300">{toast.message}</p>
+          <div className="mt-0.5 shrink-0">{TOAST_ICON[toast.kind]}</div>
+          <p className="flex-1 text-[12px] leading-relaxed text-slate-200">{toast.message}</p>
           <button
             type="button"
-            className="text-slate-600 transition hover:text-slate-300"
+            className="mt-0.5 text-[#7d8696] transition hover:text-slate-200"
             onClick={() => dismissToast(toast.id)}
             aria-label="关闭提示"
           >
-            <X size={11} />
+            <X size={13} />
           </button>
         </div>
       ))}
@@ -186,13 +191,13 @@ export function Meter({
 export function StatusDot({ status, className }: { status: PeerStatus; className?: string }) {
   const color =
     status === "online"
-      ? "bg-emerald-500"
+      ? "bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.2)]"
       : status === "isolated"
-        ? "bg-amber-500"
+        ? "bg-amber-500 shadow-[0_0_0_2px_rgba(245,158,11,0.2)]"
         : status === "pairing"
-          ? "bg-blue-500"
-          : "bg-slate-600";
-  return <span className={cn("inline-block h-[6px] w-[6px] shrink-0 rounded-full", color, className)} />;
+          ? "bg-blue-500 shadow-[0_0_0_2px_rgba(59,130,246,0.2)]"
+          : "bg-slate-500";
+  return <span className={cn("inline-block h-2 w-2 shrink-0 rounded-full", color, className)} />;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,15 +218,15 @@ export function Keycaps({
   const parts = formatChordParts(chord, os);
   const mac = os === "mac_os";
   return (
-    <span className="inline-flex flex-wrap items-center gap-0.5">
+    <span className="inline-flex flex-wrap items-center gap-1">
       {parts.map((part, index) => (
-        <span key={`${part}-${index}`} className="inline-flex items-center gap-0.5">
-          {!mac && index > 0 ? <span className="text-[11px] text-slate-600">+</span> : null}
+        <span key={`${part}-${index}`} className="inline-flex items-center gap-1">
+          {!mac && index > 0 ? <span className="text-[11px] text-[#727a8a]">+</span> : null}
           <kbd
             className={cn(
               "native-kbd",
+              size === "sm" && "native-kbd-sm",
               accent && "native-kbd-accent",
-              size === "sm" && "h-[16px] min-w-[16px] px-1 text-[11px]",
             )}
           >
             {part}
@@ -253,17 +258,17 @@ export function EmptyState({
     <div
       className={cn(
         "flex flex-col items-center justify-center text-center",
-        compact ? "px-3 py-6" : "px-6 py-12",
+        compact ? "px-4 py-7" : "px-6 py-12",
       )}
     >
-      <div className="mb-2 flex h-8 w-8 items-center justify-center rounded-md border border-hairline bg-white/[0.03] text-slate-500">
+      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-hairline bg-white/[0.04] text-[#8f97a6]">
         {icon}
       </div>
-      <p className="text-[12px] font-medium text-slate-300">{title}</p>
+      <p className="text-[13px] font-semibold text-slate-200">{title}</p>
       {description ? (
-        <p className="mt-1 max-w-sm text-[11px] leading-relaxed text-slate-600">{description}</p>
+        <p className="mt-1.5 max-w-sm text-[12px] leading-relaxed text-[#7d8696]">{description}</p>
       ) : null}
-      {action ? <div className="mt-3">{action}</div> : null}
+      {action ? <div className="mt-4">{action}</div> : null}
     </div>
   );
 }
@@ -284,11 +289,11 @@ export function PanelHeader({
 }) {
   return (
     <div className="pane-head">
-      <div className="flex min-w-0 items-center gap-1.5">
-        {icon ? <span className="text-slate-500">{icon}</span> : null}
-        <span className="truncate text-[11px] font-medium text-slate-300">{title}</span>
+      <div className="flex min-w-0 items-center gap-2">
+        {icon ? <span className="text-[#8f97a6]">{icon}</span> : null}
+        <span className="truncate text-[12.5px] font-semibold text-slate-200">{title}</span>
       </div>
-      {right ? <div className="flex shrink-0 items-center gap-1">{right}</div> : null}
+      {right ? <div className="flex shrink-0 items-center gap-1.5">{right}</div> : null}
     </div>
   );
 }
@@ -303,16 +308,16 @@ export function InlineNotice({
   return (
     <div
       className={cn(
-        "flex items-start gap-2 rounded-md border px-2.5 py-1.5 text-[11px] leading-relaxed",
-        kind === "info" && "border-blue-400/20 bg-blue-400/[0.06] text-blue-200/80",
-        kind === "warn" && "border-amber-400/20 bg-amber-400/[0.06] text-amber-200/80",
-        kind === "danger" && "border-red-400/20 bg-red-400/[0.06] text-red-200/80",
+        "flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px] leading-relaxed",
+        kind === "info" && "border-blue-400/25 bg-blue-400/[0.07] text-blue-200/90",
+        kind === "warn" && "border-amber-400/25 bg-amber-400/[0.07] text-amber-200/90",
+        kind === "danger" && "border-red-400/25 bg-red-400/[0.07] text-red-200/90",
       )}
     >
       {kind === "info" ? (
-        <Info size={12} className="mt-0.5 shrink-0" />
+        <Info size={14} className="mt-0.5 shrink-0" />
       ) : (
-        <AlertCircle size={12} className="mt-0.5 shrink-0" />
+        <AlertCircle size={14} className="mt-0.5 shrink-0" />
       )}
       <div className="min-w-0">{children}</div>
     </div>

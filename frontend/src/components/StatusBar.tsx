@@ -12,33 +12,43 @@ export function StatusBar() {
   const mac = isMacPlatform();
 
   return (
-    <footer className="statusbar flex h-6 w-full shrink-0 items-center justify-between gap-3 px-2.5">
+    <footer className="statusbar flex h-[26px] w-full shrink-0 items-center justify-between gap-3 px-3">
       <div className="flex min-w-0 items-center gap-3">
-        <span className="flex items-center gap-1 text-[11px] text-slate-500">
-          <Wifi size={9} className="text-emerald-500" />
+        <span className="flex items-center gap-1.5 text-[11px] text-[#8f97a6]">
+          <Wifi size={11} className="text-emerald-400" />
           <span className="mono">在线 {online}/{snapshot.nodes.length}</span>
         </span>
-        <span className="h-2.5 w-px bg-white/10" />
-        <span className="mono flex items-center gap-1 text-[11px] text-slate-500">
-          <Server size={9} />
+        <span className="h-3 w-px bg-white/10" />
+        <span className="mono flex items-center gap-1.5 text-[11px] text-[#8f97a6]">
+          <Server size={11} className="text-[#727a8a]" />
           {local ? `${local.addr}:${local.control_port}` : "—"}
         </span>
-        <span className="h-2.5 w-px bg-white/10" />
-        <span className="flex min-w-0 items-center gap-1 text-[11px] text-slate-500">
-          <Crosshair size={9} className={snapshot.kvm_enabled ? "text-emerald-500" : "text-slate-600"} />
-          <span className="text-slate-600">KVM</span>
-          <span className={snapshot.kvm_enabled ? "truncate text-slate-300" : "truncate text-slate-500"}>
+        <span className="h-3 w-px bg-white/10" />
+        <span className="flex min-w-0 items-center gap-1.5 text-[11px]">
+          <Crosshair
+            size={11}
+            className={snapshot.kvm_enabled ? "text-emerald-400" : "text-[#727a8a]"}
+          />
+          <span className="text-[#7d8696]">KVM</span>
+          <span
+            className={
+              snapshot.kvm_enabled
+                ? "truncate font-medium text-slate-200"
+                : "truncate text-[#7d8696]"
+            }
+          >
             {focused?.name ?? "未选择"}
           </span>
-          {!snapshot.kvm_enabled ? <span className="text-slate-600">已关闭</span> : null}
+          {!snapshot.kvm_enabled ? <span className="text-[#727a8a]">· 已暂停</span> : null}
         </span>
       </div>
-      <div className="mono flex shrink-0 items-center gap-2 text-[11px] text-slate-600">
+
+      <div className="mono hidden shrink-0 items-center gap-3 text-[11px] text-[#7d8696] md:flex">
         <span>{mac ? "⌘K" : "Ctrl+K"} 命令面板</span>
-        <span className="text-slate-700">·</span>
+        <span className="text-white/15">·</span>
         <span>{mac ? "⌘1-5" : "Ctrl+1-5"} 切换视图</span>
-        <span className="text-slate-700">·</span>
-        <span>Ctrl+Alt+Shift+Esc 紧急释放</span>
+        <span className="text-white/15">·</span>
+        <span>⌃⌥⇧Esc 紧急释放</span>
       </div>
     </footer>
   );

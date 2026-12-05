@@ -157,8 +157,8 @@ function seedState(): MeshStateSnapshot {
       control_port: 29710,
       input_port: 29711,
       displays: [
-        { id: "builtin", x: 0, y: 0, width: 3456, height: 2234, scale: 2, primary: true },
-        { id: "studio-display", x: 3456, y: 0, width: 5120, height: 2880, scale: 2, primary: false },
+        { id: "builtin", x: 0, y: 0, width: 1728, height: 1117, scale: 2, primary: true },
+        { id: "studio-display", x: 1728, y: -162, width: 2560, height: 1440, scale: 2, primary: false },
       ],
       status: "online",
       rtt_ms: 0,
@@ -563,9 +563,9 @@ function seedState(): MeshStateSnapshot {
 
   const topology: TopologyConfig = {
     placements: [
-      { node_id: localId, x: 48, y: 132 },
-      { node_id: "win-5070ti", x: 384, y: 74 },
-      { node_id: "linux-devbox", x: 720, y: 210 },
+      { node_id: localId, x: 0, y: 162 },
+      { node_id: "win-5070ti", x: 4288, y: 0 },
+      { node_id: "linux-devbox", x: 8240, y: 360 },
     ],
     edge_hysteresis_px: 12,
     hotkey_slots: {

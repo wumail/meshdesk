@@ -25,7 +25,7 @@ const PAGES: Record<ViewKey, ComponentType<DesktopPageProps>> = {
 };
 
 function AppContent() {
-  const { snapshot, loading, error, refresh, execute, toast, selectedNodeId, setSelectedNodeId } = useMesh();
+  const { snapshot, loading, error, refresh, execute, toast, setSelectedNodeId } = useMesh();
   const [view, setView] = useState<ViewKey>("topology");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pairingOpen, setPairingOpen] = useState(false);
@@ -86,15 +86,13 @@ function AppContent() {
   if (!snapshot && loading) {
     return (
       <div className="window-shell flex h-screen w-screen flex-col items-center justify-center">
-        <div className="flex h-9 w-9 items-center justify-center rounded-md border border-hairline bg-elevated">
-          <Network size={17} className="text-blue-400" />
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/12 bg-[#171b23] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
+          <Network size={22} className="text-blue-400" />
         </div>
-        <p className="mt-3 text-[12px] font-semibold tracking-wide text-slate-300">MeshDesk</p>
-        <div className="mt-1.5 flex items-center gap-1.5">
-          <Loader2 size={10} className="spin text-slate-500" />
-          <span className="mono text-[11px] uppercase tracking-[0.08em] text-slate-600">
-            connecting to mesh control plane
-          </span>
+        <p className="mt-4 text-[14px] font-semibold tracking-wide text-slate-200">MeshDesk</p>
+        <div className="mt-2 flex items-center gap-2 text-[#7d8696]">
+          <Loader2 size={13} className="spin" />
+          <span className="mono text-[11.5px]">正在连接本地控制平面…</span>
         </div>
       </div>
     );
@@ -102,15 +100,17 @@ function AppContent() {
 
   if (!snapshot) {
     return (
-      <div className="window-shell flex h-screen w-screen flex-col items-center justify-center">
-        <ShieldAlert size={20} className="text-red-400" />
-        <p className="mt-2 text-[12px] font-medium text-slate-200">无法连接 MeshDesk 控制平面</p>
-        <p className="mono mt-1 max-w-md break-words text-center text-[11px] leading-relaxed text-slate-600">
+      <div className="window-shell flex h-screen w-screen flex-col items-center justify-center px-6 text-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-red-400/25 bg-red-500/10 text-red-400">
+          <ShieldAlert size={22} />
+        </div>
+        <p className="mt-4 text-[14px] font-semibold text-slate-200">无法连接 MeshDesk 控制平面</p>
+        <p className="mono mt-1.5 max-w-md break-words text-[12px] leading-relaxed text-[#7d8696]">
           {error}
         </p>
         <button
           type="button"
-          className="native-btn native-btn-primary mt-3"
+          className="native-btn native-btn-primary mt-4"
           onClick={() => {
             void refresh();
             toast("正在重新连接…", "info");
@@ -125,7 +125,7 @@ function AppContent() {
   const Page = PAGES[view];
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden window-shell">
+    <div className="window-shell flex h-screen w-screen flex-col overflow-hidden">
       <TopToolbar
         view={view}
         onChangeView={goView}

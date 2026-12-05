@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, Fingerprint, Plus, RefreshCw, Wifi } from "lucide-react";
+import { Check, Copy, Fingerprint, Plus, RefreshCw, ShieldCheck, Wifi } from "lucide-react";
 import type { DiscoveredPeer } from "../types/mesh";
 import { api, isTauri } from "../lib/ipc";
 import { cn, copyText, osLabel } from "../lib/utils";
@@ -72,7 +72,7 @@ export function PairingModal({
     }
     setJoining(true);
     const node = await execute(() => api.joinPeer(joinAddr.trim(), port, joinCode.trim()), {
-      success: "设备已加入 Mesh · join_peer",
+      success: "设备已安全加入 Mesh",
     });
     setJoining(false);
     if (node) {
@@ -82,15 +82,15 @@ export function PairingModal({
     }
   };
 
-  const groupedCode = pairing ? `${pairing.code.slice(0, 3)} ${pairing.code.slice(3)}` : "— — —";
+  const codeDigits = pairing ? pairing.code.slice(0, 6).split("") : ["—", "—", "—", "—", "—", "—"];
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="配对设备"
-      subtitle="6 位配对码 + SHA-256 证书指纹，局域网内端到端加密直连。"
-      icon={<Plus size={14} />}
+      subtitle="6 位一次一密配对码配合 TLS SHA-256 证书指纹，局域网内端到端加密直连。"
+      icon={<Plus size={16} className="text-blue-400" />}
       width="max-w-3xl"
       footer={
         <>
@@ -103,91 +103,122 @@ export function PairingModal({
             disabled={joining}
             onClick={() => void submitJoin()}
           >
-            {joining ? <RefreshCw size={11} className="spin" /> : <Check size={11} />}
-            加入 Mesh
+            {joining ? <RefreshCw size={12} className="spin" /> : <Check size={12} />}
+            <span>加入 Mesh</span>
           </button>
         </>
       }
     >
-      <div className="grid gap-3 md:grid-cols-[0.85fr_1.15fr]">
-        <div className="surface p-3">
-          <div className="flex items-center justify-between">
-            <span className="panel-label">本机配对码</span>
-            <button
-              type="button"
-              className="native-btn native-btn-xs"
-              disabled={starting}
-              onClick={() => void refreshPairing()}
-            >
-              <RefreshCw size={9} className={starting ? "spin" : ""} />
-              刷新
-            </button>
-          </div>
-          <div className="mt-2 rounded-[5px] border border-hairline bg-black/25 px-3 py-3 text-center">
-            <div className="mono text-[26px] font-semibold tracking-[0.24em] text-slate-100">{groupedCode}</div>
-            <div className="mono mt-1 text-[11px] uppercase tracking-[0.08em] text-slate-600">
-              有效期至{" "}
-              {pairing
-                ? new Date(pairing.expires_at).toLocaleTimeString("zh-CN", { hour12: false })
-                : "—"}
+      <div className="grid gap-4 md:grid-cols-[0.95fr_1.05fr]">
+        <div className="inspector-card flex flex-col justify-between gap-3">
+          <div>
+            <div className="flex items-center justify-between">
+              <span className="panel-label flex items-center gap-1.5">
+                <ShieldCheck size={12} className="text-emerald-400" />
+                本机配对码
+              </span>
+              <button
+                type="button"
+                className="native-btn native-btn-xs"
+                disabled={starting}
+                onClick={() => void refreshPairing()}
+              >
+                <RefreshCw size={11} className={starting ? "spin" : ""} />
+                刷新
+              </button>
+            </div>
+
+            <div className="mt-3 rounded-lg border border-white/[0.08] bg-[#0d0f13] px-3 py-4">
+              <div className="flex items-center justify-center gap-1.5">
+                {codeDigits.slice(0, 3).map((digit, i) => (
+                  <span
+                    key={`d1-${i}`}
+                    className="mono flex h-11 w-9 items-center justify-center rounded-md border border-white/12 bg-[#1a1f29] text-[22px] font-semibold text-slate-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                  >
+                    {digit}
+                  </span>
+                ))}
+                <span className="mx-1 text-[#727a8a]">—</span>
+                {codeDigits.slice(3, 6).map((digit, i) => (
+                  <span
+                    key={`d2-${i}`}
+                    className="mono flex h-11 w-9 items-center justify-center rounded-md border border-white/12 bg-[#1a1f29] text-[22px] font-semibold text-slate-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                  >
+                    {digit}
+                  </span>
+                ))}
+              </div>
+              <div className="mono mt-2.5 text-center text-[11px] text-[#7d8696]">
+                有效期至{" "}
+                {pairing
+                  ? new Date(pairing.expires_at).toLocaleTimeString("zh-CN", { hour12: false })
+                  : "—"}
+              </div>
             </div>
           </div>
-          <div className="mt-2 flex items-start gap-2 border-t border-hairline pt-2">
-            <Fingerprint size={11} className="mt-0.5 shrink-0 text-slate-500" />
-            <div className="min-w-0 flex-1">
-              <p className="panel-label text-[11px]">SHA-256 指纹</p>
-              <p className="mono mt-1 break-all text-[11px] leading-relaxed text-slate-400">
-                {pairing?.fingerprint ?? "—"}
-              </p>
+
+          <div className="border-t border-hairline pt-3">
+            <div className="flex items-start gap-2">
+              <Fingerprint size={14} className="mt-0.5 shrink-0 text-[#8f97a6]" />
+              <div className="min-w-0 flex-1">
+                <p className="panel-label">SHA-256 证书指纹</p>
+                <p className="mono mt-1 break-all text-[11px] leading-relaxed text-[#a3aab8]">
+                  {pairing?.fingerprint ?? "—"}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn shrink-0"
+                title="复制指纹"
+                onClick={async () => {
+                  const ok = await copyText(pairing?.fingerprint ?? "");
+                  toast(ok ? "指纹已复制" : "复制失败", ok ? "success" : "error");
+                }}
+              >
+                <Copy size={13} />
+              </button>
             </div>
-            <button
-              type="button"
-              className="icon-btn shrink-0"
-              title="复制指纹"
-              onClick={async () => {
-                const ok = await copyText(pairing?.fingerprint ?? "");
-                toast(ok ? "指纹已复制" : "复制失败", ok ? "success" : "error");
-              }}
-            >
-              <Copy size={11} />
-            </button>
+            <p className="mt-2.5 text-[11.5px] leading-relaxed text-[#7d8696]">
+              在另一台设备输入上方 6 位数字即可自动完成证书固定与双向信任。
+            </p>
           </div>
-          <p className="mt-2 border-t border-hairline pt-2 text-[11px] leading-relaxed text-slate-500">
-            在另一台设备打开配对面板，输入此 6 位码即可完成双向认证。
-          </p>
         </div>
 
-        <div className="space-y-3">
-          <div>
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="panel-label flex items-center gap-1">
-                <Wifi size={9} className="text-blue-400" />
-                mDNS 发现
+        <div className="flex flex-col gap-3">
+          <div className="inspector-card">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="panel-label flex items-center gap-1.5">
+                <Wifi size={12} className="text-blue-400" />
+                mDNS 局域网发现
               </span>
-              <span className="mono text-[11px] text-slate-600">
-                {snapshot?.discovered.length ?? 0} peers
+              <span className="native-badge h-[18px]">
+                {snapshot?.discovered.length ?? 0} 台在线
               </span>
             </div>
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               {(snapshot?.discovered ?? []).length === 0 ? (
-                <p className="rounded-[5px] border border-dashed border-white/10 px-3 py-3 text-center text-[11px] text-slate-500">
-                  局域网内暂未发现其他 MeshDesk 设备
+                <p className="rounded-md border border-dashed border-white/10 px-3 py-4 text-center text-[12px] text-[#7d8696]">
+                  局域网内暂未发现未配对的 MeshDesk 设备
                 </p>
               ) : (
                 snapshot?.discovered.map((peer) => (
                   <div
                     key={peer.node_id}
-                    className="flex items-center gap-2 rounded-[5px] border border-hairline bg-white/[0.02] px-2 py-1.5"
+                    className="flex items-center gap-2.5 rounded-lg border border-white/[0.07] bg-[#11141b] px-2.5 py-2"
                   >
                     <NodeGlyph os={peer.os} size="sm" />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-[11px] font-medium text-slate-200">{peer.name}</p>
-                      <p className="mono text-[11px] text-slate-600">
+                      <p className="truncate text-[12px] font-medium text-slate-200">{peer.name}</p>
+                      <p className="mono text-[11px] text-[#7d8696]">
                         {peer.addr}:{peer.control_port} · {osLabel(peer.os)}
                       </p>
                     </div>
-                    <button type="button" className="native-btn native-btn-xs" onClick={() => fillPeer(peer)}>
-                      填入
+                    <button
+                      type="button"
+                      className="native-btn native-btn-xs"
+                      onClick={() => fillPeer(peer)}
+                    >
+                      填入地址
                     </button>
                   </div>
                 ))
@@ -195,33 +226,41 @@ export function PairingModal({
             </div>
           </div>
 
-          <div className="surface-flat p-2.5">
-            <div className="panel-label mb-1.5">手动 IP : Port + 配对码</div>
-            <div className="grid grid-cols-[1fr_82px] gap-1.5">
-              <input
-                className="native-input mono text-[11px]"
-                placeholder="192.168.1.42"
-                value={joinAddr}
-                onChange={(event) => setJoinAddr(event.target.value)}
-              />
-              <input
-                className="native-input mono text-[11px]"
-                placeholder="29710"
-                value={joinPort}
-                onChange={(event) => setJoinPort(event.target.value.replace(/[^\d]/g, ""))}
-              />
+          <div className="inspector-card">
+            <div className="panel-label mb-2.5">连接目标设备</div>
+            <div className="grid grid-cols-[1fr_92px] gap-2">
+              <label className="block">
+                <span className="mb-1 block text-[11px] text-[#8f97a6]">IP / 主机名</span>
+                <input
+                  className="native-input mono"
+                  placeholder="192.168.1.42"
+                  value={joinAddr}
+                  onChange={(event) => setJoinAddr(event.target.value)}
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-[11px] text-[#8f97a6]">控制端口</span>
+                <input
+                  className="native-input mono"
+                  placeholder="29710"
+                  value={joinPort}
+                  onChange={(event) => setJoinPort(event.target.value.replace(/[^\d]/g, ""))}
+                />
+              </label>
             </div>
-            <input
-              className={cn(
-                "native-input mono mt-1.5 text-center text-[14px] tracking-[0.28em]",
-                joinCode.length > 0 && "text-slate-100",
-              )}
-              placeholder="000000"
-              maxLength={6}
-              value={joinCode}
-              onChange={(event) => setJoinCode(event.target.value.replace(/[^\d]/g, "").slice(0, 6))}
-            />
-            <p className="mono mt-1.5 text-[11px] text-slate-600">joinPeer(addr, controlPort, pairingCode)</p>
+            <label className="mt-2.5 block">
+              <span className="mb-1 block text-[11px] text-[#8f97a6]">对方配对码</span>
+              <input
+                className={cn(
+                  "native-input mono h-9 text-center text-[16px] font-semibold tracking-[0.34em]",
+                  joinCode.length > 0 && "text-slate-100",
+                )}
+                placeholder="000000"
+                maxLength={6}
+                value={joinCode}
+                onChange={(event) => setJoinCode(event.target.value.replace(/[^\d]/g, "").slice(0, 6))}
+              />
+            </label>
           </div>
         </div>
       </div>

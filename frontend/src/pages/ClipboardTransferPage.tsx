@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   ClipboardCopy,
   ClipboardPaste,
-  Clock3,
   Copy,
   File as FileIcon,
   FileText,
@@ -34,7 +33,8 @@ import {
   shortSha,
 } from "../lib/utils";
 import { useMesh } from "../store/MeshProvider";
-import { Meter, StatusDot } from "../components/ui";
+import { OsIcon } from "../components/NodeVisuals";
+import { EmptyState, Meter, StatusDot } from "../components/ui";
 
 type HistoryFilter = "all" | "text" | "code" | "image";
 
@@ -132,7 +132,9 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
   const historyKey = filteredHistory.map((item) => item.id).join("|");
   useEffect(() => {
     setSelectedItemId((prev) =>
-      prev && filteredHistory.some((item) => item.id === prev) ? prev : (filteredHistory[0]?.id ?? null),
+      prev && filteredHistory.some((item) => item.id === prev)
+        ? prev
+        : (filteredHistory[0]?.id ?? null),
     );
   }, [historyKey]);
 
@@ -172,7 +174,7 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
 
   const sendFiles = async () => {
     if (files.length === 0) {
-      toast("请先选择文件", "error");
+      toast("请先选择要传输的文件", "error");
       return;
     }
     if (targets.length === 0) {
@@ -180,10 +182,15 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
       return;
     }
     setSending(true);
-    const meta: FileMeta[] = files.map((file) => ({ path: file.path, name: file.name, size: file.size }));
-    const result = await execute(() => api.sendFiles(targets, files.map((file) => file.path), meta), {
-      success: `已开始向 ${targets.length} 个节点传输 ${files.length} 个文件`,
-    });
+    const meta: FileMeta[] = files.map((file) => ({
+      path: file.path,
+      name: file.name,
+      size: file.size,
+    }));
+    const result = await execute(
+      () => api.sendFiles(targets, files.map((file) => file.path), meta),
+      { success: `已向 ${targets.length} 个节点发送 ${files.length} 个文件` },
+    );
     setSending(false);
     if (result) setFiles([]);
   };
@@ -194,7 +201,7 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
       return;
     }
     await execute(() => api.pushClipboardItem(text), {
-      success: "剪贴板内容已推送到 Mesh",
+      success: "剪贴板内容已同步到全网在线节点",
     });
   };
 
@@ -213,7 +220,7 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
     anchor.href = `data:image/png;base64,${item.content.png_base64}`;
     anchor.download = `meshdesk-clipboard-${item.id}.png`;
     anchor.click();
-    toast("浏览器不支持图片写入，已下载 PNG", "info");
+    toast("浏览器不支持直接写入图片，已导出 PNG", "info");
   };
 
   const readLocalClipboard = async () => {
@@ -228,110 +235,121 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
 
   return (
     <div className="flex h-full min-h-0 w-full overflow-hidden">
-      <aside className="flex w-[290px] shrink-0 flex-col border-r border-hairline bg-sidebar">
+      {/* Left History Sidebar */}
+      <aside className="flex w-[312px] shrink-0 flex-col border-r border-hairline bg-sidebar">
         <div className="pane-head">
-          <span className="font-medium">剪贴板历史</span>
-          <span className="native-badge">{history.length}</span>
+          <span className="text-[12.5px] font-semibold text-slate-200">剪贴板历史</span>
+          <span className="native-badge">{history.length} 条</span>
         </div>
 
-        <div className="border-b border-hairline px-2 py-2">
-          <div className="flex items-center gap-1.5">
-            <span className="panel-label shrink-0 text-[11px]">节点</span>
-            <select
-              className="native-select h-[23px] min-w-0 flex-1 text-[11px]"
-              value={selectedNode?.node_id ?? ""}
-              onChange={(event) => setSelectedNodeId(event.target.value)}
-            >
-              {nodes.map((node) => (
-                <option key={node.node_id} value={node.node_id}>
-                  {node.name}
-                </option>
-              ))}
-            </select>
-            <StatusDot status={selectedNode?.status ?? "offline"} />
-          </div>
-          <div className="seg mt-1.5 w-full">
-            {(
-              [
-                ["bidirectional", "双向", ArrowLeftRight],
-                ["send_only", "仅发", Send],
-                ["paused", "暂停", Pause],
-              ] as Array<[ClipboardSyncMode, string, typeof Send]>
-            ).map(([mode, label, Icon]) => (
-              <button
-                key={mode}
-                type="button"
-                className={cn(
-                  "seg-btn flex-1",
-                  selectedNode?.clipboard_mode === mode && "seg-btn-active",
-                  selectedNode?.status !== "online" && "opacity-40",
-                )}
-                disabled={!selectedNode || selectedNode.status !== "online"}
-                onClick={() =>
-                  selectedNode &&
-                  void execute(() => api.setClipboardMode(selectedNode.node_id, mode), {
-                    success: `${selectedNode.name} 剪贴板 → ${clipboardModeLabel(mode)}`,
-                  })
-                }
+        {/* Node sync mode */}
+        <div className="border-b border-hairline p-2.5">
+          <div className="inspector-card space-y-2 p-2.5">
+            <div className="flex items-center gap-2">
+              <span className="text-[11.5px] text-[#8f97a6]">节点同步</span>
+              <select
+                className="native-select h-[26px] min-w-0 flex-1 text-[11.5px]"
+                value={selectedNode?.node_id ?? ""}
+                onChange={(event) => setSelectedNodeId(event.target.value)}
               >
-                <Icon size={9} />
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
+                {nodes.map((node) => (
+                  <option key={node.node_id} value={node.node_id}>
+                    {node.name}
+                  </option>
+                ))}
+              </select>
+              <StatusDot status={selectedNode?.status ?? "offline"} />
+            </div>
 
-        <div className="border-b border-hairline px-2 py-1.5">
-          <div className="relative">
-            <Search size={10} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-600" />
-            <input
-              className="native-input h-[25px] pl-6 text-[11px]"
-              placeholder="搜索文本 / 来源 / SHA…"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-          </div>
-          <div className="mt-1.5 flex items-center gap-1">
-            <div className="seg flex-1">
+            <div className="seg w-full">
               {(
                 [
-                  ["all", "全部"],
-                  ["text", "文本"],
-                  ["code", "代码"],
-                  ["image", "图片"],
-                ] as Array<[HistoryFilter, string]>
-              ).map(([key, label]) => (
+                  ["bidirectional", "双向", ArrowLeftRight],
+                  ["send_only", "仅发", Send],
+                  ["paused", "暂停", Pause],
+                ] as Array<[ClipboardSyncMode, string, typeof Send]>
+              ).map(([mode, label, Icon]) => (
                 <button
-                  key={key}
+                  key={mode}
                   type="button"
-                  className={cn("seg-btn flex-1 px-0", filter === key && "seg-btn-active")}
-                  onClick={() => setFilter(key)}
+                  className={cn(
+                    "seg-btn flex-1 text-[11.5px]",
+                    selectedNode?.clipboard_mode === mode && "seg-btn-active",
+                    selectedNode?.status !== "online" && "opacity-40",
+                  )}
+                  disabled={!selectedNode || selectedNode.status !== "online"}
+                  onClick={() =>
+                    selectedNode &&
+                    void execute(() => api.setClipboardMode(selectedNode.node_id, mode), {
+                      success: `${selectedNode.name} 剪贴板 → ${clipboardModeLabel(mode)}`,
+                    })
+                  }
                 >
-                  {label}
+                  <Icon size={11} />
+                  <span>{label}</span>
                 </button>
               ))}
             </div>
           </div>
-          <div className="mono mt-1 flex items-center gap-1 text-[11px] text-slate-600">
-            <span className="truncate">来源: {originFilter === "all" ? "全部" : selectedNode?.name ?? originFilter}</span>
-            {originFilter !== "all" ? (
-              <button
-                type="button"
-                className="ml-auto text-slate-500 hover:text-slate-300"
-                onClick={() => setOriginFilter("all")}
-              >
-                <X size={9} />
-              </button>
-            ) : null}
-          </div>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-          {filteredHistory.length === 0 ? (
-            <div className="px-4 py-10 text-center">
-              <ClipboardPaste size={16} className="mx-auto text-slate-600" />
-              <p className="mt-2 text-[11px] text-slate-500">没有匹配的剪贴板记录</p>
+        {/* Search & Filters */}
+        <div className="space-y-2 border-b border-hairline p-2.5">
+          <div className="relative">
+            <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[#727a8a]" />
+            <input
+              className="native-input h-[28px] pl-8 text-[12px]"
+              placeholder="搜索内容、来源节点或 SHA…"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+          </div>
+
+          <div className="seg w-full">
+            {(
+              [
+                ["all", "全部"],
+                ["text", "文本"],
+                ["code", "代码"],
+                ["image", "图片"],
+              ] as Array<[HistoryFilter, string]>
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={cn("seg-btn flex-1 px-0 text-[11.5px]", filter === key && "seg-btn-active")}
+                onClick={() => setFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {originFilter !== "all" ? (
+            <div className="flex items-center justify-between rounded-md border border-blue-400/25 bg-blue-500/10 px-2 py-1 text-[11px] text-blue-200">
+              <span className="truncate">
+                仅看来源：{nodes.find((n) => n.node_id === originFilter)?.name ?? originFilter}
+              </span>
+              <button
+                type="button"
+                className="ml-2 text-blue-200/80 hover:text-white"
+                onClick={() => setOriginFilter("all")}
+              >
+                <X size={12} />
+              </button>
             </div>
+          ) : null}
+        </div>
+
+        {/* History Items */}
+        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto scroll-thin p-2">
+          {filteredHistory.length === 0 ? (
+            <EmptyState
+              compact
+              icon={<ClipboardPaste size={16} />}
+              title="没有匹配的剪贴板记录"
+              description="尝试清空搜索词，或在下方快速推送一段内容。"
+            />
           ) : (
             filteredHistory.map((item) => {
               const code = isCode(item);
@@ -342,35 +360,53 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
                   type="button"
                   onClick={() => setSelectedItemId(item.id)}
                   className={cn(
-                    "relative flex w-full flex-col gap-1 border-b border-white/[0.04] px-2.5 py-2 text-left",
-                    active ? "bg-blue-500/[0.13]" : "hover:bg-white/[0.035]",
+                    "flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition",
+                    active
+                      ? "border-blue-400/35 bg-blue-500/[0.12] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                      : "border-transparent hover:border-white/[0.06] hover:bg-white/[0.04]",
                   )}
                 >
-                  {active ? <span className="absolute bottom-1 left-0 top-1 w-[2px] rounded-r bg-blue-500" /> : null}
-                  <span className="flex w-full items-center gap-1.5">
-                    {item.content.kind === "image_png" ? (
-                      <ImageIcon size={10} className="text-amber-400" />
-                    ) : code ? (
-                      <FileText size={10} className="text-cyan-400" />
-                    ) : (
-                      <FileText size={10} className="text-slate-500" />
-                    )}
-                    <span className="min-w-0 flex-1 truncate text-[11px] text-slate-300">
-                      {item.content.kind === "image_png"
-                        ? `${item.content.width}×${item.content.height} PNG`
-                        : item.content.text.slice(0, 42) || "(空)"}
+                  {item.content.kind === "image_png" ? (
+                    <img
+                      src={`data:image/png;base64,${item.content.png_base64}`}
+                      alt="thumbnail"
+                      className="mt-0.5 h-8 w-10 shrink-0 rounded border border-white/12 bg-[#0d0f13] object-cover"
+                    />
+                  ) : (
+                    <span
+                      className={cn(
+                        "mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border",
+                        code
+                          ? "border-cyan-400/25 bg-cyan-500/10 text-cyan-300"
+                          : "border-white/10 bg-white/[0.04] text-[#8f97a6]",
+                      )}
+                    >
+                      <FileText size={13} />
                     </span>
-                    <span className="mono shrink-0 text-[11px] text-slate-600">{relativeTime(item.created_at)}</span>
-                  </span>
-                  <span className="mono flex w-full items-center gap-1.5 pl-[16px] text-[11px] text-slate-600">
-                    <span className="truncate">{item.origin_name}</span>
-                    <span className="text-slate-700">·</span>
-                    <span>{item.content.kind === "image_png" ? "PNG" : code ? "CODE" : "TEXT"}</span>
-                    <span className="ml-auto flex items-center gap-0.5">
-                      <Hash size={7} />
-                      {shortSha(item.sha256, 8)}
-                    </span>
-                  </span>
+                  )}
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <p
+                        className={cn(
+                          "line-clamp-2 text-[12px] leading-snug",
+                          active ? "font-medium text-white" : "text-slate-200",
+                        )}
+                      >
+                        {item.content.kind === "image_png"
+                          ? `PNG 图像 (${item.content.width}×${item.content.height})`
+                          : item.content.text.trim() || "(空文本)"}
+                      </p>
+                    </div>
+                    <div className="mono mt-1.5 flex items-center gap-1.5 text-[10.5px] text-[#7d8696]">
+                      <span className="truncate">{item.origin_name}</span>
+                      <span className="text-white/20">·</span>
+                      <span>
+                        {item.content.kind === "image_png" ? "PNG" : code ? "CODE" : "TEXT"}
+                      </span>
+                      <span className="ml-auto shrink-0">{relativeTime(item.created_at)}</span>
+                    </div>
+                  </div>
                 </button>
               );
             })
@@ -378,43 +414,56 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
         </div>
       </aside>
 
+      {/* Right Main Pane */}
       <section className="flex min-w-0 flex-1 flex-col">
+        {/* Top: Clipboard Preview + Composer */}
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="pane-head">
-            <span className="flex min-w-0 items-center gap-1.5">
-              <ClipboardCopy size={11} className="text-slate-500" />
-              <span className="font-medium">内容预览</span>
+            <span className="flex min-w-0 items-center gap-2">
+              <ClipboardCopy size={14} className="text-blue-400" />
+              <span className="text-[12.5px] font-semibold text-slate-200">内容预览</span>
             </span>
             {selectedItem ? (
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-2">
                 <span className="native-badge">{selectedItem.origin_name}</span>
-                <span className="mono text-[11px] text-slate-600">{shortSha(selectedItem.sha256, 12)}</span>
+                <button
+                  type="button"
+                  className="native-badge cursor-default hover:border-white/20"
+                  title="点击复制 SHA-256"
+                  onClick={async () => {
+                    const ok = await copyText(selectedItem.sha256);
+                    toast(ok ? "SHA-256 已复制" : "复制失败", ok ? "success" : "error");
+                  }}
+                >
+                  <Hash size={10} />
+                  {shortSha(selectedItem.sha256, 12)}
+                </button>
               </div>
             ) : null}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-auto scroll-thin bg-[#0f1116] p-3">
+          <div className="min-h-0 flex-1 overflow-auto scroll-thin bg-[#0b0d11] p-4">
             {!selectedItem ? (
-              <div className="flex h-full items-center justify-center">
-                <div className="text-center">
-                  <ClipboardPaste size={18} className="mx-auto text-slate-600" />
-                  <p className="mt-2 text-[11px] text-slate-500">从左侧选择一条剪贴板记录</p>
-                </div>
-              </div>
+              <EmptyState
+                icon={<ClipboardPaste size={18} />}
+                title="选择一条剪贴板记录"
+                description="从左侧列表选择跨设备捕获的文本、代码片段或 PNG 截图。"
+              />
             ) : selectedItem.content.kind === "text" ? (
-              <pre className="select-text min-h-full whitespace-pre-wrap break-words rounded-[5px] border border-hairline bg-black/25 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-slate-300">
+              <pre className="select-text min-h-full whitespace-pre-wrap break-words rounded-lg border border-white/[0.08] bg-[#13161c] p-4 font-mono text-[12px] leading-relaxed text-slate-200">
                 {selectedItem.content.text}
               </pre>
             ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-2">
-                <div className="hatch max-h-full overflow-hidden rounded-[5px] border border-hairline">
+              <div className="flex h-full flex-col items-center justify-center gap-3">
+                <div className="hatch max-h-[calc(100%-32px)] overflow-hidden rounded-lg border border-white/12 p-2 shadow-2xl">
                   <img
                     src={`data:image/png;base64,${selectedItem.content.png_base64}`}
                     alt={`${selectedItem.origin_name} clipboard PNG`}
-                    className="max-h-[calc(100%-28px)] max-w-full object-contain"
+                    className="max-h-full max-w-full rounded object-contain"
                   />
                 </div>
-                <span className="mono text-[11px] text-slate-500">
+                <span className="native-badge">
+                  <ImageIcon size={11} />
                   {selectedItem.content.width}×{selectedItem.content.height} PNG ·{" "}
                   {Math.round((selectedItem.content.png_base64.length * 3) / 4 / 1024)} KB
                 </span>
@@ -422,15 +471,16 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
             )}
           </div>
 
-          <div className="flex h-[34px] shrink-0 items-center gap-1.5 border-t border-hairline px-2.5">
+          {/* Quick Push & Actions Bar */}
+          <div className="flex h-[46px] shrink-0 items-center gap-2 border-t border-hairline bg-sidebar px-3.5">
             <button
               type="button"
               className="native-btn native-btn-sm"
               disabled={!selectedItem}
               onClick={() => selectedItem && void copyItem(selectedItem)}
             >
-              <Copy size={10} />
-              复制
+              <Copy size={12} />
+              <span>复制</span>
             </button>
             <button
               type="button"
@@ -438,13 +488,13 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
               disabled={!selectedItem || selectedItem.content.kind !== "text"}
               onClick={() => selectedItem && void pushText(itemText(selectedItem))}
             >
-              <Send size={10} />
-              推送到全网
+              <Send size={12} />
+              <span>推送到全网</span>
             </button>
-            <span className="mx-1 h-3.5 w-px bg-white/10" />
+            <span className="mx-1 h-4 w-px bg-white/10" />
             <input
-              className="native-input h-[24px] min-w-0 flex-1 text-[11px]"
-              placeholder="快速组合一段文本并推送…"
+              className="native-input h-[30px] min-w-0 flex-1 pr-3"
+              placeholder="输入文本并回车广播到全网剪贴板…"
               value={composer}
               onChange={(event) => setComposer(event.target.value)}
               onKeyDown={(event) => {
@@ -454,38 +504,46 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
                 }
               }}
             />
-            <button type="button" className="icon-btn" title="读取本机剪贴板" onClick={() => void readLocalClipboard()}>
-              <ClipboardPaste size={11} />
+            <button
+              type="button"
+              className="icon-btn"
+              title="从本机剪贴板读取"
+              onClick={() => void readLocalClipboard()}
+            >
+              <ClipboardPaste size={14} />
             </button>
             <button
               type="button"
-              className="native-btn native-btn-xs"
+              className="native-btn native-btn-sm"
               disabled={!composer.trim()}
               onClick={async () => {
                 await pushText(composer);
                 setComposer("");
               }}
             >
-              <Send size={9} />
-              推送
+              <Send size={12} />
+              <span>推送</span>
             </button>
           </div>
         </div>
 
-        <div className="flex h-[220px] shrink-0 flex-col border-t border-hairline bg-sidebar">
+        {/* Bottom: Balanced File Direct Transfer Dock */}
+        <div className="flex h-[248px] shrink-0 flex-col border-t border-hairline bg-sidebar">
           <div className="pane-head">
-            <span className="flex items-center gap-1.5 font-medium">
-              <Upload size={11} className="text-slate-500" />
-              文件直传
+            <span className="flex items-center gap-2">
+              <Upload size={14} className="text-blue-400" />
+              <span className="text-[12.5px] font-semibold text-slate-200">点对点文件直传</span>
             </span>
-            <span className="mono text-[11px] text-slate-600">
-              {activeTransfers.length} active · {snapshot.transfers.length} records
+            <span className="mono text-[11px] text-[#7d8696]">
+              {activeTransfers.length} 进行中 · 共 {snapshot.transfers.length} 条记录
             </span>
           </div>
 
-          <div className="flex min-h-0 flex-1">
-            <div className="flex w-[232px] shrink-0 flex-col gap-1 border-r border-hairline p-2">
-              <div className="flex max-h-[38px] flex-wrap gap-1 overflow-y-auto scroll-thin">
+          <div className="grid min-h-0 flex-1 grid-cols-[1.05fr_1fr]">
+            {/* Left Dropzone & Targets */}
+            <div className="flex min-h-0 flex-col gap-2.5 border-r border-hairline p-3">
+              <div className="flex max-h-[34px] flex-wrap items-center gap-1.5 overflow-y-auto scroll-thin">
+                <span className="panel-label mr-1">目标</span>
                 {remoteNodes.map((node) => {
                   const checked = targets.includes(node.node_id);
                   return (
@@ -495,20 +553,20 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
                       disabled={node.status !== "online"}
                       onClick={() => toggleTarget(node.node_id)}
                       className={cn(
-                        "flex h-[17px] items-center gap-1 rounded-[3px] border px-1 text-[11px] transition",
+                        "flex h-[24px] items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition",
                         checked
-                          ? "border-blue-400/35 bg-blue-500/15 text-blue-200"
-                          : "border-white/10 bg-black/20 text-slate-500",
+                          ? "border-blue-400/45 bg-blue-500/18 text-blue-100"
+                          : "border-white/10 bg-[#0d0f13] text-[#8f97a6] hover:text-slate-200",
                         node.status !== "online" && "opacity-40",
                       )}
                     >
-                      <span className={cn("h-1 w-1 rounded-full", checked ? "bg-blue-400" : "bg-slate-600")} />
-                      {node.name}
+                      <OsIcon os={node.os} size={11} />
+                      <span>{node.name}</span>
                     </button>
                   );
                 })}
                 {remoteNodes.length === 0 ? (
-                  <span className="text-[11px] text-slate-600">暂无远端节点</span>
+                  <span className="text-[11.5px] text-[#7d8696]">暂无远端在线节点</span>
                 ) : null}
               </div>
 
@@ -526,14 +584,21 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
                 onDragLeave={() => setDragOver(false)}
                 onDrop={onDrop}
                 className={cn(
-                  "flex h-[48px] cursor-pointer items-center justify-center gap-1.5 rounded-[4px] border border-dashed text-center transition",
+                  "flex h-[62px] shrink-0 cursor-pointer items-center justify-center gap-2.5 rounded-lg border border-dashed text-center transition",
                   dragOver
-                    ? "border-blue-400/60 bg-blue-500/[0.08]"
-                    : "border-white/12 bg-black/20 hover:border-blue-400/30",
+                    ? "border-blue-400/70 bg-blue-500/[0.1]"
+                    : "border-white/14 bg-[#0d0f13] hover:border-blue-400/40 hover:bg-[#101319]",
                 )}
               >
-                <FileIcon size={12} className={dragOver ? "text-blue-400" : "text-slate-500"} />
-                <span className="text-[11px] text-slate-400">{dragOver ? "松开以添加" : "拖入或选择文件"}</span>
+                <FileIcon size={16} className={dragOver ? "text-blue-400" : "text-[#8f97a6]"} />
+                <div className="text-left">
+                  <p className="text-[12px] font-medium text-slate-200">
+                    {dragOver ? "松开以添加文件" : "拖拽文件至此，或点击浏览选择"}
+                  </p>
+                  <p className="mono text-[10.5px] text-[#7d8696]">
+                    TLS 加密直传 · SHA-256 端到端校验{isTauri ? "" : " · Web 预览模式"}
+                  </p>
+                </div>
               </div>
               <input
                 ref={inputRef}
@@ -547,24 +612,32 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
               />
 
               <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-                {files.map((file) => (
-                  <div key={file.path} className="flex items-center gap-1 py-0.5">
-                    <FileText size={9} className="shrink-0 text-slate-500" />
-                    <span className="min-w-0 flex-1 truncate text-[11px] text-slate-400">{file.name}</span>
-                    <span className="mono shrink-0 text-[11px] text-slate-600">
-                      {file.size > 0 ? formatBytes(file.size, 0) : "—"}
-                    </span>
-                    <button
-                      type="button"
-                      className="text-slate-600 hover:text-red-300"
-                      onClick={() => setFiles((prev) => prev.filter((item) => item.path !== file.path))}
-                    >
-                      <Trash2 size={8} />
-                    </button>
+                {files.length > 0 ? (
+                  <div className="space-y-1">
+                    {files.map((file) => (
+                      <div
+                        key={file.path}
+                        className="flex items-center gap-2 rounded-md border border-white/[0.06] bg-[#101319] px-2 py-1"
+                      >
+                        <FileText size={12} className="shrink-0 text-blue-400" />
+                        <span className="min-w-0 flex-1 truncate text-[11.5px] text-slate-200">
+                          {file.name}
+                        </span>
+                        <span className="mono shrink-0 text-[10.5px] text-[#7d8696]">
+                          {file.size > 0 ? formatBytes(file.size, 0) : "—"}
+                        </span>
+                        <button
+                          type="button"
+                          className="text-[#7d8696] hover:text-red-300"
+                          onClick={() =>
+                            setFiles((prev) => prev.filter((item) => item.path !== file.path))
+                          }
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                ))}
-                {files.length === 0 ? (
-                  <p className="mono text-[11px] text-slate-600">未选择文件{isTauri ? " · webview drag-drop" : ""}</p>
                 ) : null}
               </div>
 
@@ -574,19 +647,24 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
                 disabled={sending || files.length === 0 || targets.length === 0}
                 onClick={() => void sendFiles()}
               >
-                {sending ? <Loader2 size={10} className="spin" /> : <Upload size={10} />}
-                发送到 {targets.length} 个节点
+                {sending ? <Loader2 size={12} className="spin" /> : <Upload size={12} />}
+            <span>
+              {files.length > 0
+                ? `发送 ${files.length} 个文件到 ${targets.length} 个节点`
+                : `选择文件发送到 ${targets.length} 个节点`}
+            </span>
               </button>
             </div>
 
-            <div className="min-w-0 flex-1 overflow-y-auto scroll-thin p-2">
+            {/* Right Transfer Queue */}
+            <div className="min-h-0 overflow-y-auto scroll-thin p-3">
               {snapshot.transfers.length === 0 ? (
                 <div className="flex h-full items-center justify-center">
-                  <p className="text-[11px] text-slate-600">传输队列为空</p>
+                  <p className="text-[12px] text-[#7d8696]">暂无文件传输记录</p>
                 </div>
               ) : (
-                <div className="space-y-1">
-                  {snapshot.transfers.slice(0, 12).map((transfer) => {
+                <div className="space-y-2">
+                  {snapshot.transfers.slice(0, 14).map((transfer) => {
                     const progress =
                       transfer.size_bytes > 0
                         ? Math.min(100, (transfer.transferred_bytes / transfer.size_bytes) * 100)
@@ -595,17 +673,24 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
                       .map((id) => nodes.find((node) => node.node_id === id)?.name ?? id)
                       .join(" · ");
                     return (
-                      <div key={transfer.id} className="rounded-[4px] border border-white/[0.06] bg-black/15 px-2 py-1">
-                        <div className="flex items-center gap-1.5">
+                      <div
+                        key={transfer.id}
+                        className="rounded-lg border border-white/[0.07] bg-[#101319] p-2.5"
+                      >
+                        <div className="flex items-center gap-2">
                           {transfer.status === "completed" ? (
-                            <CheckCircle2 size={10} className="shrink-0 text-emerald-400" />
+                            <CheckCircle2 size={13} className="shrink-0 text-emerald-400" />
                           ) : transfer.status === "failed" ? (
-                            <XCircle size={10} className="shrink-0 text-red-400" />
+                            <XCircle size={13} className="shrink-0 text-red-400" />
                           ) : (
-                            <Loader2 size={10} className="spin shrink-0 text-blue-400" />
+                            <Loader2 size={13} className="spin shrink-0 text-blue-400" />
                           )}
-                          <span className="min-w-0 flex-1 truncate text-[11px] text-slate-300">{transfer.filename}</span>
-                          <span className="mono shrink-0 text-[11px] text-slate-500">{Math.round(progress)}%</span>
+                          <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-slate-200">
+                            {transfer.filename}
+                          </span>
+                          <span className="mono shrink-0 text-[11px] font-medium text-[#a3aab8]">
+                            {Math.round(progress)}%
+                          </span>
                         </div>
                         <Meter
                           value={progress}
@@ -616,17 +701,18 @@ export function ClipboardTransferPage(_props: DesktopPageProps) {
                                 ? "teal"
                                 : "blue"
                           }
-                          className="mt-1 h-[3px]"
+                          className="mt-2 h-[4px]"
                         />
-                        <div className="mono mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-600">
+                        <div className="mono mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[#7d8696]">
                           <span className="truncate">
-                            {formatBytes(transfer.transferred_bytes)} / {formatBytes(transfer.size_bytes)} · {targetNames}
+                            {formatBytes(transfer.transferred_bytes)} /{" "}
+                            {formatBytes(transfer.size_bytes)} → {targetNames}
                           </span>
                           <span className="shrink-0">
                             {transfer.status === "completed" ? (
-                              <span className="flex items-center gap-0.5 text-emerald-400/80">
-                                <ShieldCheck size={8} />
-                                SHA-256 {shortSha(transfer.sha256, 10)}
+                              <span className="flex items-center gap-1 text-emerald-400/90">
+                                <ShieldCheck size={11} />
+                                {shortSha(transfer.sha256, 8)}
                               </span>
                             ) : (
                               transfer.status

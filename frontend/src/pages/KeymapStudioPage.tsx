@@ -4,8 +4,10 @@ import {
   Check,
   Keyboard,
   Loader2,
+  Pencil,
   Plus,
   Radio,
+  RotateCcw,
   Save,
   SlidersHorizontal,
   Trash2,
@@ -21,7 +23,6 @@ import type {
 import type { DesktopPageProps } from "../lib/views";
 import { api } from "../lib/ipc";
 import {
-  EMPTY_MODS,
   IDENTITY_SWAP,
   MODIFIER_ROLES,
   MODIFIER_ROLE_LABEL,
@@ -31,7 +32,7 @@ import {
 import { cn, osLabel, uid } from "../lib/utils";
 import { useMesh } from "../store/MeshProvider";
 import { ChordEditor } from "../components/ChordEditor";
-import { Keycaps, Modal, Switch } from "../components/ui";
+import { EmptyState, Keycaps, Modal, Switch } from "../components/ui";
 
 function defaultSwap(): RemapProfile["modifier_swap"] {
   return { ctrl: "meta", alt: "alt", shift: "shift", meta: "ctrl" };
@@ -84,7 +85,6 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
   }, [selectedNodeId]);
 
   const profiles = draft?.profiles ?? [];
-  const visibleProfiles = profiles;
   const profile = profiles.find((item) => item.id === selectedId) ?? profiles[0];
   const dirty = useMemo(
     () => Boolean(draft && keymap && JSON.stringify(draft) !== JSON.stringify(keymap)),
@@ -110,7 +110,10 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
     });
   };
 
-  const updateModifier = (role: keyof RemapProfile["modifier_swap"], target: RemapProfile["modifier_swap"][typeof role]) => {
+  const updateModifier = (
+    role: keyof RemapProfile["modifier_swap"],
+    target: RemapProfile["modifier_swap"][typeof role],
+  ) => {
     updateProfile((current) => ({
       ...current,
       modifier_swap: { ...current.modifier_swap, [role]: target },
@@ -187,7 +190,7 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
     });
     setRuleEditorOpen(false);
     setEditingRule(null);
-    toast("规则已更新，保存后写入矩阵", "info");
+    toast("规则已更新，保存后生效", "info");
   };
 
   const deleteRule = (ruleId: string) => {
@@ -220,7 +223,7 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
         setCaptured(chord);
         setResult(response);
       } catch (error) {
-        toast(`testKeyRemap 失败：${String(error)}`, "error");
+        toast(`按键测试失败：${String(error)}`, "error");
       } finally {
         setTesting(false);
       }
@@ -249,7 +252,7 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
   if (!draft) {
     return (
       <div className="flex h-full items-center justify-center">
-        <p className="text-[11px] text-slate-500">正在读取键位映射…</p>
+        <p className="text-[12px] text-[#7d8696]">正在读取键位映射矩阵…</p>
       </div>
     );
   }
@@ -263,18 +266,24 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
     if (first) setSelectedId(first.id);
   };
 
+  const matchedRule =
+    result?.matched_rule_id && profile
+      ? profile.shortcut_rules.find((item) => item.id === result.matched_rule_id)
+      : null;
+
   return (
     <div className="flex h-full min-h-0 w-full overflow-hidden">
-      <aside className="flex w-[200px] shrink-0 flex-col border-r border-hairline bg-sidebar">
+      {/* Left Profiles Sidebar */}
+      <aside className="flex w-[228px] shrink-0 flex-col border-r border-hairline bg-sidebar">
         <div className="pane-head">
-          <span className="font-medium">方案</span>
-          <button type="button" className="icon-btn" onClick={addProfile} title="新建方案">
-            <Plus size={12} />
+          <span className="text-[12.5px] font-semibold text-slate-200">映射方案</span>
+          <button type="button" className="icon-btn h-6 w-6" onClick={addProfile} title="新建方案">
+            <Plus size={13} />
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto scroll-thin py-1">
-          {visibleProfiles.map((item) => {
+        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto scroll-thin p-2">
+          {profiles.map((item) => {
             const active = item.id === profile?.id;
             const node = item.target_node_id
               ? snapshot?.nodes.find((candidate) => candidate.node_id === item.target_node_id)
@@ -285,204 +294,294 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
                 type="button"
                 onClick={() => setSelectedId(item.id)}
                 className={cn(
-                  "relative flex w-full flex-col gap-1 px-2.5 py-1.5 text-left",
-                  active ? "bg-blue-500/[0.13]" : "hover:bg-white/[0.035]",
+                  "flex w-full flex-col gap-1.5 rounded-lg border px-2.5 py-2 text-left transition",
+                  active
+                    ? "border-blue-400/35 bg-blue-500/[0.12] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                    : "border-transparent hover:border-white/[0.06] hover:bg-white/[0.04]",
                 )}
               >
-                {active ? <span className="absolute bottom-1 left-0 top-1 w-[2px] rounded-r bg-blue-500" /> : null}
-                <span className="flex w-full items-center gap-1.5">
-                  <Keyboard size={10} className={active ? "text-blue-400" : "text-slate-600"} />
-                  <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-slate-300">{item.name}</span>
-                  <span className="mono text-[11px] text-slate-600">{item.shortcut_rules.length}</span>
-                </span>
-                <span className="mono flex w-full items-center gap-1 pl-[16px] text-[11px] text-slate-600">
+                <div className="flex w-full items-center gap-2">
+                  <Keyboard size={13} className={active ? "text-blue-400" : "text-[#7d8696]"} />
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 truncate text-[12px] font-medium",
+                      active ? "text-white" : "text-slate-200",
+                    )}
+                  >
+                    {item.name}
+                  </span>
+                  <span className="native-badge h-[18px] px-1.5 text-[10.5px]">
+                    {item.shortcut_rules.length}
+                  </span>
+                </div>
+                <div className="mono flex w-full items-center gap-1.5 pl-[21px] text-[10.5px] text-[#8f97a6]">
                   <span>{osLabel(item.source_os)}</span>
-                  <ArrowRight size={7} />
+                  <ArrowRight size={10} className="text-[#727a8a]" />
                   <span>{osLabel(item.target_os)}</span>
-                  {node ? <span className="native-badge ml-auto h-[13px] px-1 text-[11px]">{node.name}</span> : null}
-                </span>
+                  {node ? (
+                    <span className="ml-auto truncate rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] leading-none text-slate-300">
+                      {node.name}
+                    </span>
+                  ) : null}
+                </div>
               </button>
             );
           })}
         </div>
 
-        <div className="shrink-0 space-y-1 border-t border-hairline p-1.5">
+        <div className="shrink-0 space-y-2 border-t border-hairline bg-[#11141a] p-2.5">
           <button type="button" className="native-btn native-btn-sm w-full" onClick={addProfile}>
-            <Plus size={10} />
-            新建方案
+            <Plus size={12} />
+            <span>新建方案</span>
           </button>
           <select
-            className="native-select h-[24px] text-[11px]"
+            className="native-select h-[28px] text-[11.5px]"
             value=""
             onChange={(event) => {
               const nodeId = event.target.value;
               if (nodeId) addOverride(nodeId);
             }}
           >
-            <option value="">+ 设备覆写…</option>
+            <option value="">+ 添加设备覆写…</option>
             {remoteNodes.map((node) => (
               <option key={node.node_id} value={node.node_id}>
                 {node.name} · {osLabel(node.os)}
               </option>
             ))}
           </select>
-          <div className="mono flex items-center justify-between px-1 text-[11px] text-slate-600">
-            <span>{profiles.length} 方案</span>
-            <span>{profiles.reduce((sum, item) => sum + item.shortcut_rules.length, 0)} 规则</span>
+          <div className="mono flex items-center justify-between px-1 text-[11px] text-[#7d8696]">
+            <span>{profiles.length} 套方案</span>
+            <span>{profiles.reduce((sum, item) => sum + item.shortcut_rules.length, 0)} 条规则</span>
           </div>
         </div>
       </aside>
 
+      {/* Main Editor */}
       <section className="flex min-w-0 flex-1 flex-col">
         {profile ? (
           <>
-            <div className="flex h-[34px] shrink-0 items-center gap-2 border-b border-hairline px-2.5">
+            {/* Profile Toolbar */}
+            <div className="flex h-[48px] shrink-0 items-center gap-2 border-b border-hairline bg-sidebar px-3.5">
               <input
-                className="native-input h-[24px] w-[180px] border-transparent bg-transparent px-1 text-[12px] font-semibold focus:border-blue-400/60 focus:bg-black/20"
+                className="native-input h-[30px] min-w-[120px] max-w-[180px] flex-1 border-transparent bg-transparent px-1.5 text-[14px] font-semibold text-slate-100 focus:border-blue-400/60 focus:bg-[#0d0f13]"
                 value={profile.name}
-                onChange={(event) => updateProfile((current) => ({ ...current, name: event.target.value }))}
+                onChange={(event) =>
+                  updateProfile((current) => ({ ...current, name: event.target.value }))
+                }
               />
-              <select
-                className="native-select h-[24px] w-[92px] text-[11px]"
-                value={profile.source_os}
-                onChange={(event) =>
-                  updateProfile((current) => ({ ...current, source_os: event.target.value as OsKind }))
-                }
-              >
-                <option value="mac_os">macOS</option>
-                <option value="windows">Windows</option>
-                <option value="linux">Linux</option>
-              </select>
-              <ArrowRight size={9} className="text-slate-600" />
-              <select
-                className="native-select h-[24px] w-[92px] text-[11px]"
-                value={profile.target_os}
-                onChange={(event) =>
-                  updateProfile((current) => ({ ...current, target_os: event.target.value as OsKind }))
-                }
-              >
-                <option value="mac_os">macOS</option>
-                <option value="windows">Windows</option>
-                <option value="linux">Linux</option>
-              </select>
-              <span className="mx-1 h-3.5 w-px bg-white/10" />
-              <span className="panel-label text-[11px]">节点</span>
-              <select
-                className="native-select h-[24px] w-[132px] text-[11px]"
-                value={scopeNodeId}
-                onChange={(event) => changeScope(event.target.value)}
-              >
-                <option value="">全部节点</option>
-                {snapshot?.nodes.map((node) => (
-                  <option key={node.node_id} value={node.node_id}>
-                    {node.name}
-                  </option>
-                ))}
-              </select>
-              <span className="native-badge">{profile.shortcut_rules.length} 规则</span>
-              <button
-                type="button"
-                className="icon-btn ml-auto hover:text-red-300"
-                onClick={removeProfile}
-                title="删除方案"
-              >
-                <Trash2 size={11} />
-              </button>
-            </div>
 
-            <div className="flex h-[36px] shrink-0 items-center gap-2 border-b border-hairline bg-[#151820] px-2.5">
-              <span className="panel-label text-[11px]">修饰键交换</span>
-              {MODIFIER_ROLES.map((role) => (
-                <div key={role} className="flex items-center gap-1">
-                  <span className="native-kbd h-[18px] min-w-[30px] px-1 text-[11px]">{MODIFIER_ROLE_LABEL[role]}</span>
-                  <ArrowRight size={8} className="text-slate-600" />
-                  <select
-                    className="native-select h-[22px] w-[64px] text-[11px]"
-                    value={profile.modifier_swap[role]}
-                    onChange={(event) => updateModifier(role, event.target.value as RemapProfile["modifier_swap"][typeof role])}
-                  >
-                    {MODIFIER_ROLES.map((target) => (
-                      <option key={target} value={target}>
-                        {MODIFIER_ROLE_LABEL[target]}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ))}
-              <button
-                type="button"
-                className="native-btn native-btn-xs"
-                onClick={() => updateProfile((current) => ({ ...current, modifier_swap: { ...IDENTITY_SWAP } }))}
-                title="重置为恒等映射"
-              >
-                重置
-              </button>
-              <div className="ml-auto flex items-center gap-2">
-                <span className="text-[11px] text-slate-500">滚轮反转</span>
-                <Switch
-                  checked={profile.scroll_invert}
-                  onChange={(next) => updateProfile((current) => ({ ...current, scroll_invert: next }))}
-                  label="方案滚轮反转"
-                />
-                <span className="mx-1 h-3.5 w-px bg-white/10" />
+              <div className="flex shrink-0 items-center gap-1.5">
+                <select
+                  className="native-select h-[28px] w-[104px] shrink-0"
+                  value={profile.source_os}
+                  onChange={(event) =>
+                    updateProfile((current) => ({
+                      ...current,
+                      source_os: event.target.value as OsKind,
+                    }))
+                  }
+                >
+                  <option value="mac_os">macOS</option>
+                  <option value="windows">Windows</option>
+                  <option value="linux">Linux</option>
+                </select>
+                <ArrowRight size={13} className="shrink-0 text-[#727a8a]" />
+                <select
+                  className="native-select h-[28px] w-[104px] shrink-0"
+                  value={profile.target_os}
+                  onChange={(event) =>
+                    updateProfile((current) => ({
+                      ...current,
+                      target_os: event.target.value as OsKind,
+                    }))
+                  }
+                >
+                  <option value="mac_os">macOS</option>
+                  <option value="windows">Windows</option>
+                  <option value="linux">Linux</option>
+                </select>
+              </div>
+
+              <span className="h-4 w-px shrink-0 bg-white/10" />
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="shrink-0 whitespace-nowrap text-[11.5px] text-[#8f97a6]">范围</span>
+                <select
+                  className="native-select h-[28px] w-[152px] shrink-0"
+                  value={scopeNodeId}
+                  onChange={(event) => changeScope(event.target.value)}
+                >
+                  <option value="">全部节点</option>
+                  {snapshot?.nodes.map((node) => (
+                    <option key={node.node_id} value={node.node_id}>
+                      {node.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="ml-auto flex shrink-0 items-center gap-1.5">
                 {dirty ? (
-                  <span className="flex items-center gap-1 text-[11px] text-amber-400">
-                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                  <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-amber-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
                     未保存
                   </span>
                 ) : null}
-                <button type="button" className="native-btn native-btn-sm native-btn-primary" onClick={() => void save()}>
-                  <Save size={10} />
-                  保存规则
+                <button
+                  type="button"
+                  className="icon-btn hover:text-red-300"
+                  onClick={removeProfile}
+                  title="删除当前方案"
+                >
+                  <Trash2 size={14} />
+                </button>
+                <button
+                  type="button"
+                  className={cn("native-btn native-btn-sm", dirty && "native-btn-primary")}
+                  onClick={() => void save()}
+                >
+                  <Save size={12} />
+                  <span>保存规则</span>
                 </button>
               </div>
             </div>
 
-            <div className="flex h-[30px] shrink-0 items-center justify-between border-b border-hairline px-2.5">
-              <span className="text-[11px] font-medium text-slate-300">快捷键规则</span>
+            {/* Modifier Swap Matrix Card */}
+            <div className="border-b border-hairline bg-[#0f1218] p-3">
+              <div className="inspector-card space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="panel-label">修饰键交换矩阵</span>
+                    <span className="text-[11.5px] text-[#7d8696]">
+                      物理键按下时自动映射为目标系统修饰键
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11.5px] text-[#a3aab8]">滚轮反转</span>
+                      <Switch
+                        checked={profile.scroll_invert}
+                        onChange={(next) =>
+                          updateProfile((current) => ({ ...current, scroll_invert: next }))
+                        }
+                        label="方案滚轮反转"
+                      />
+                    </div>
+                    <span className="h-3.5 w-px bg-white/10" />
+                    <button
+                      type="button"
+                      className="native-btn native-btn-xs"
+                      onClick={() =>
+                        updateProfile((current) => ({
+                          ...current,
+                          modifier_swap: { ...IDENTITY_SWAP },
+                        }))
+                      }
+                      title="重置为恒等映射"
+                    >
+                      <RotateCcw size={11} />
+                      <span>重置恒等</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+                  {MODIFIER_ROLES.map((role) => {
+                    const swapped = profile.modifier_swap[role] !== role;
+                    return (
+                      <div
+                        key={role}
+                        className={cn(
+                          "flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 transition",
+                          swapped
+                            ? "border-blue-400/30 bg-blue-500/[0.08]"
+                            : "border-white/[0.07] bg-[#11141a]",
+                        )}
+                      >
+                        <span className={cn("native-kbd", swapped && "native-kbd-accent")}>
+                          {MODIFIER_ROLE_LABEL[role]}
+                        </span>
+                        <ArrowRight
+                          size={12}
+                          className={swapped ? "text-blue-300" : "text-[#727a8a]"}
+                        />
+                        <select
+                          className="native-select h-[26px] w-[84px] text-[11.5px]"
+                          value={profile.modifier_swap[role]}
+                          onChange={(event) =>
+                            updateModifier(
+                              role,
+                              event.target.value as RemapProfile["modifier_swap"][typeof role],
+                            )
+                          }
+                        >
+                          {MODIFIER_ROLES.map((target) => (
+                            <option key={target} value={target}>
+                              {MODIFIER_ROLE_LABEL[target]}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Rules Subheader */}
+            <div className="flex h-[38px] shrink-0 items-center justify-between border-b border-hairline bg-sidebar px-3.5">
+              <div className="flex items-center gap-2">
+                <span className="text-[12.5px] font-semibold text-slate-200">快捷键例外规则</span>
+                <span className="native-badge">{profile.shortcut_rules.length} 条</span>
+              </div>
               <button
                 type="button"
-                className="native-btn native-btn-xs"
+                className="native-btn native-btn-sm native-btn-primary"
                 onClick={() => {
                   setEditingRule(null);
                   setRuleEditorOpen(true);
                 }}
               >
-                <Plus size={9} />
-                添加规则
+                <Plus size={12} />
+                <span>添加规则</span>
               </button>
             </div>
 
+            {/* Rules Table */}
             <div className="min-h-0 flex-1 overflow-auto scroll-thin">
-              <div className="native-table-head keymap-grid sticky top-0 z-10 h-6 border-b border-hairline bg-[#151820] px-2.5">
+              <div className="native-table-head keymap-grid sticky top-0 z-10 h-8 border-b border-hairline bg-[#13161c] px-3.5">
                 <span>启用</span>
-                <span>From · 源组合键</span>
-                <span>To · 目标行为</span>
-                <span>应用过滤</span>
-                <span />
-                <span>操作</span>
+                <span>源组合键 · 说明</span>
+                <span>目标行为</span>
+                <span>应用范围</span>
+                <span className="text-right">操作</span>
               </div>
+
               {profile.shortcut_rules.length === 0 ? (
-                <div className="px-4 py-10 text-center">
-                  <p className="text-[11px] text-slate-500">该方案还没有例外规则。</p>
-                  <button
-                    type="button"
-                    className="native-btn native-btn-xs mt-2"
-                    onClick={() => {
-                      setEditingRule(null);
-                      setRuleEditorOpen(true);
-                    }}
-                  >
-                    <Plus size={9} />
-                    添加第一条
-                  </button>
-                </div>
+                <EmptyState
+                  icon={<Keyboard size={18} />}
+                  title="当前方案暂无快捷键例外规则"
+                  description="修饰键交换已自动生效；添加组合键规则可覆盖 Mac ⌘Tab / ⌘Q / 终端 Ctrl+C 等场景。"
+                  action={
+                    <button
+                      type="button"
+                      className="native-btn native-btn-sm native-btn-primary"
+                      onClick={() => {
+                        setEditingRule(null);
+                        setRuleEditorOpen(true);
+                      }}
+                    >
+                      <Plus size={12} />
+                      <span>添加第一条规则</span>
+                    </button>
+                  }
+                />
               ) : (
                 profile.shortcut_rules.map((rule) => (
                   <div
                     key={rule.id}
-                    className="keymap-grid border-b border-white/[0.045] px-2.5 py-1 hover:bg-white/[0.025]"
-                    style={{ minHeight: 34 }}
+                    className="group keymap-grid border-b border-white/[0.045] px-3.5 py-2 transition hover:bg-white/[0.03]"
+                    style={{ minHeight: 44 }}
                   >
                     <div>
                       <Switch
@@ -491,59 +590,73 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
                         label={`${rule.description} 启用`}
                       />
                     </div>
+
                     <button
                       type="button"
-                      className="flex min-w-0 items-center gap-1.5 text-left"
+                      className="flex min-w-0 items-center gap-2.5 text-left"
                       onClick={() => {
                         setEditingRule(rule);
                         setRuleEditorOpen(true);
                       }}
                     >
                       <Keycaps chord={rule.from} os={profile.source_os} size="sm" />
-                      <span className={cn("truncate text-[11px]", rule.enabled ? "text-slate-400" : "text-slate-600 line-through")}>
-                        {rule.description || "未命名"}
+                      <span
+                        className={cn(
+                          "truncate text-[12px]",
+                          rule.enabled ? "text-slate-200" : "text-[#727a8a] line-through",
+                        )}
+                      >
+                        {rule.description || "未命名规则"}
                       </span>
                     </button>
-                    <div className="flex min-w-0 items-center gap-1">
+
+                    <div className="flex min-w-0 items-center gap-1.5">
                       {rule.to.kind === "chord" ? (
                         <Keycaps chord={rule.to.value} os={profile.target_os} accent size="sm" />
                       ) : rule.to.kind === "swallow" ? (
-                        <span className="native-badge border-red-400/25 bg-red-500/10 text-red-300">SWALLOW</span>
+                        <span className="native-badge border-red-400/30 bg-red-500/12 text-red-300">
+                          SWALLOW · 拦截
+                        </span>
                       ) : (
-                        <span className="native-badge border-cyan-400/25 bg-cyan-500/10 text-cyan-300">PASSTHROUGH</span>
+                        <span className="native-badge border-cyan-400/30 bg-cyan-500/12 text-cyan-300">
+                          PASSTHROUGH · 透传
+                        </span>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      className="native-badge max-w-full justify-start truncate border-white/[0.07] px-1 text-[11px] text-slate-500"
-                      title={rule.app_filter ?? "所有应用"}
-                      onClick={() => {
-                        setEditingRule(rule);
-                        setRuleEditorOpen(true);
-                      }}
-                    >
-                      {rule.app_filter ?? "所有应用"}
-                    </button>
-                    <span className="mono truncate text-[11px] text-slate-700">{rule.id.slice(-6)}</span>
-                    <div className="flex items-center justify-end gap-0.5">
+
+                    <div>
                       <button
                         type="button"
-                        className="icon-btn h-5 w-5"
+                        className="native-badge max-w-full justify-start truncate border-white/[0.08] px-2 text-[#a3aab8] hover:border-white/15 hover:text-slate-200"
+                        title={rule.app_filter ?? "所有应用"}
                         onClick={() => {
                           setEditingRule(rule);
                           setRuleEditorOpen(true);
                         }}
-                        title="编辑"
                       >
-                        <SlidersHorizontal size={9} />
+                        {rule.app_filter ?? "全部应用"}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-end gap-1 opacity-70 transition group-hover:opacity-100">
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => {
+                          setEditingRule(rule);
+                          setRuleEditorOpen(true);
+                        }}
+                        title="编辑规则"
+                      >
+                        <Pencil size={13} />
                       </button>
                       <button
                         type="button"
-                        className="icon-btn h-5 w-5 hover:text-red-300"
+                        className="icon-btn hover:text-red-300"
                         onClick={() => deleteRule(rule.id)}
-                        title="删除"
+                        title="删除规则"
                       >
-                        <Trash2 size={9} />
+                        <Trash2 size={13} />
                       </button>
                     </div>
                   </div>
@@ -551,52 +664,61 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
               )}
             </div>
 
-            <div className="flex h-[38px] shrink-0 items-center gap-2 border-t border-hairline bg-[#151820] px-2.5">
+            {/* Live Key Test Dock */}
+            <div className="flex h-[52px] shrink-0 items-center gap-3 border-t border-hairline bg-sidebar px-3.5">
               <button
                 type="button"
                 onClick={() => setCaptureActive(true)}
                 className={cn(
-                  "flex h-[26px] items-center gap-1.5 rounded-[5px] border px-2 text-[11px] transition",
+                  "native-btn h-[32px] px-3",
                   captureActive
-                    ? "border-blue-400/60 bg-blue-500/15 text-blue-200"
-                    : "border-white/10 bg-black/20 text-slate-400 hover:text-slate-200",
+                    ? "border-blue-400/60 bg-blue-500/20 text-blue-100"
+                    : "border-white/15 bg-[#1f2430] text-slate-200",
                 )}
               >
                 {captureActive ? (
-                  <Radio size={10} className="animate-pulse text-blue-400" />
+                  <Radio size={13} className="animate-pulse text-blue-300" />
                 ) : testing ? (
-                  <Loader2 size={10} className="spin" />
+                  <Loader2 size={13} className="spin text-blue-400" />
                 ) : (
-                  <Keyboard size={10} />
+                  <Keyboard size={13} className="text-blue-400" />
                 )}
-                {captureActive ? "按下组合键…" : "按键测试"}
+                <span>{captureActive ? "请按下组合键…" : "按键实时测试"}</span>
               </button>
-              <span className="panel-label text-[11px]">IN</span>
-              {captured ? <Keycaps chord={captured} os={sourceOs} size="sm" /> : <span className="mono text-[11px] text-slate-600">—</span>}
-              <ArrowRight size={9} className="text-slate-600" />
-              <span className="panel-label text-[11px]">OUT</span>
-              {result?.output.kind === "chord" ? (
-                <Keycaps chord={result.output.value} os={targetOs} accent size="sm" />
-              ) : result?.output.kind === "swallow" ? (
-                <span className="flex items-center gap-1 text-[11px] text-red-300">
-                  <X size={9} /> swallowed
-                </span>
-              ) : result?.output.kind === "passthrough" ? (
-                <span className="flex items-center gap-1 text-[11px] text-cyan-300">
-                  <Check size={9} /> passthrough
-                </span>
-              ) : (
-                <span className="mono text-[11px] text-slate-600">—</span>
-              )}
-              {result?.matched_rule_id ? (
-                <span className="native-badge h-[14px] border-emerald-500/20 bg-emerald-500/10 px-1 text-[11px] text-emerald-300">
-                  RULE
-                </span>
-              ) : null}
-              <div className="ml-auto flex items-center gap-1.5">
+
+              <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+                <span className="panel-label shrink-0">IN</span>
+                {captured ? (
+                  <Keycaps chord={captured} os={sourceOs} size="sm" />
+                ) : (
+                  <span className="mono text-[11.5px] text-[#727a8a]">等待输入</span>
+                )}
+                <ArrowRight size={13} className="shrink-0 text-[#727a8a]" />
+                <span className="panel-label shrink-0">OUT</span>
+                {result?.output.kind === "chord" ? (
+                  <Keycaps chord={result.output.value} os={targetOs} accent size="sm" />
+                ) : result?.output.kind === "swallow" ? (
+                  <span className="flex items-center gap-1 text-[12px] font-medium text-red-300">
+                    <X size={13} /> 已拦截
+                  </span>
+                ) : result?.output.kind === "passthrough" ? (
+                  <span className="flex items-center gap-1 text-[12px] font-medium text-cyan-300">
+                    <Check size={13} /> 原样透传
+                  </span>
+                ) : (
+                  <span className="mono text-[11.5px] text-[#727a8a]">—</span>
+                )}
+                {result?.matched_rule_id ? (
+                  <span className="native-badge ml-1 truncate border-emerald-500/25 bg-emerald-500/12 text-emerald-300">
+                    命中: {matchedRule?.description || result.matched_rule_id}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
                 <input
-                  className="native-input h-[22px] w-[100px] font-mono text-[11px]"
-                  placeholder="前台应用"
+                  className="native-input mono h-[28px] w-[124px] text-[11.5px]"
+                  placeholder="模拟前台应用"
                   value={foregroundApp}
                   onChange={(event) => {
                     setForegroundApp(event.target.value);
@@ -604,14 +726,14 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
                   }}
                 />
                 <select
-                  className="native-select h-[22px] w-[104px] text-[11px]"
+                  className="native-select h-[28px] w-[126px] text-[11.5px]"
                   value={targetNodeId}
                   onChange={(event) => {
                     setTargetNodeId(event.target.value);
                     setResult(null);
                   }}
                 >
-                  <option value="">全局 OS</option>
+                  <option value="">全局默认</option>
                   {snapshot?.nodes.map((node) => (
                     <option key={node.node_id} value={node.node_id}>
                       {node.name}
@@ -622,8 +744,8 @@ export function KeymapStudioPage(_props: DesktopPageProps) {
             </div>
           </>
         ) : (
-          <div className="flex flex-1 items-center justify-center text-[11px] text-slate-600">
-            当前节点筛选下暂无方案，请新建。
+          <div className="flex flex-1 items-center justify-center text-[12px] text-[#7d8696]">
+            当前节点筛选下暂无方案，请点击左下角新建。
           </div>
         )}
       </section>
@@ -672,8 +794,8 @@ function RuleEditorModal({
       open
       onClose={onClose}
       title={initial ? "编辑快捷键规则" : "添加快捷键规则"}
-      subtitle="定义源组合键到目标组合键的精确翻译，可限定前台应用。"
-      icon={<SlidersHorizontal size={13} />}
+      subtitle="定义源组合键到目标组合键的精确映射，并可按前台进程名限定生效范围。"
+      icon={<SlidersHorizontal size={15} className="text-blue-400" />}
       width="max-w-lg"
       footer={
         <>
@@ -685,36 +807,36 @@ function RuleEditorModal({
             className="native-btn native-btn-primary"
             onClick={() => onSave({ ...rule, description: rule.description.trim() || "自定义快捷键" })}
           >
-            <Check size={11} />
-            应用规则
+            <Check size={12} />
+            <span>应用规则</span>
           </button>
         </>
       }
     >
-      <div className="space-y-3">
+      <div className="space-y-3.5">
         <label className="block">
-          <span className="panel-label mb-1 block">描述</span>
+          <span className="panel-label mb-1.5 block">规则说明</span>
           <input
             className="native-input"
-            placeholder="快捷键用途"
+            placeholder="例如：终端 Ctrl+C 透传"
             value={rule.description}
             onChange={(event) => setRule({ ...rule, description: event.target.value })}
           />
         </label>
 
         <div>
-          <span className="panel-label mb-1 block">From · 源组合键</span>
+          <span className="panel-label mb-1.5 block">From · 源组合键</span>
           <ChordEditor value={rule.from} onChange={(from) => setRule({ ...rule, from })} />
         </div>
 
         <div>
-          <span className="panel-label mb-1 block">To · 目标行为</span>
-          <div className="seg mb-1.5">
+          <span className="panel-label mb-1.5 block">To · 目标行为</span>
+          <div className="seg mb-2">
             {(
               [
                 ["chord", "映射组合键"],
-                ["swallow", "吞掉"],
-                ["passthrough", "透传"],
+                ["swallow", "拦截吞掉"],
+                ["passthrough", "原样透传"],
               ] as const
             ).map(([kind, label]) => (
               <button
@@ -733,29 +855,29 @@ function RuleEditorModal({
               onChange={(value) => setRule({ ...rule, to: { kind: "chord", value } })}
             />
           ) : (
-            <p className="surface-flat px-2.5 py-2 text-[11px] leading-relaxed text-slate-500">
+            <p className="surface-flat px-3 py-2.5 text-[12px] leading-relaxed text-[#8f97a6]">
               {rule.to.kind === "swallow"
-                ? "匹配时完全吞掉该组合键，不向目标节点发送任何按键。"
-                : "匹配时跳过修饰键交换，将原始组合键原样发送到目标节点。"}
+                ? "匹配时直接拦截该组合键，不向目标节点注入任何按键事件。"
+                : "匹配时跳过全局修饰键交换，将原始物理组合键原样发送到目标节点。"}
             </p>
           )}
         </div>
 
         <label className="block">
-          <span className="panel-label mb-1 block">App filter · 应用过滤</span>
+          <span className="panel-label mb-1.5 block">应用进程过滤（可选）</span>
           <input
-            className="native-input mono text-[11px]"
+            className="native-input mono"
             placeholder="terminal|wezterm|wt.exe"
             value={rule.app_filter ?? ""}
             onChange={(event) =>
               setRule({ ...rule, app_filter: event.target.value.trim() ? event.target.value : null })
             }
           />
-          <p className="mt-1 text-[11px] text-slate-600">使用 | 分隔多个子串；留空表示所有应用。</p>
+          <p className="mt-1 text-[11px] text-[#7d8696]">使用 | 分隔多个进程关键字；留空则对所有应用生效。</p>
         </label>
 
-        <div className="surface-flat flex items-center justify-between px-2.5 py-1.5">
-          <span className="text-[11px] text-slate-400">启用此规则</span>
+        <div className="surface-flat flex items-center justify-between px-3 py-2">
+          <span className="text-[12px] text-slate-200">启用此规则</span>
           <Switch checked={rule.enabled} onChange={(enabled) => setRule({ ...rule, enabled })} label="启用规则" />
         </div>
       </div>

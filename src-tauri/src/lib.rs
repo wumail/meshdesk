@@ -57,9 +57,40 @@ pub struct DesktopState {
     last_explicit_focus_at: Mutex<Option<Instant>>,
     mini_opened_at: Mutex<Option<Instant>>,
     mini_closed_at: Mutex<Option<Instant>>,
+    mini_visible: AtomicBool,
     mini_ready: AtomicBool,
     mini_pending_show: AtomicBool,
+    mini_creating: AtomicBool,
+    main_creating: AtomicBool,
+    hud_creating: AtomicBool,
+    mini_visibility_seq: AtomicU64,
+    main_visibility_seq: AtomicU64,
     mini_anchor_pos: Mutex<Option<(f64, f64)>>,
+}
+
+#[derive(Copy, Clone)]
+enum CreationFlag {
+    Mini,
+    Main,
+    Hud,
+}
+
+struct CreationGuard {
+    app: AppHandle,
+    kind: CreationFlag,
+}
+
+impl Drop for CreationGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.app.try_state::<DesktopState>() {
+            let flag = match self.kind {
+                CreationFlag::Mini => &state.mini_creating,
+                CreationFlag::Main => &state.main_creating,
+                CreationFlag::Hud => &state.hud_creating,
+            };
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -200,7 +231,11 @@ fn update_topology(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn focus_node(app: AppHandle, state: State<'_, DesktopState>, node_id: NodeId) -> Result<(), String> {
+async fn focus_node(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    node_id: NodeId,
+) -> Result<(), String> {
     let runtime = state.runtime.clone();
     runtime.focus_node(&node_id).map_err(err)?;
     *state
@@ -414,13 +449,13 @@ async fn toggle_node_sshd(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn enter_lightweight_mode(app: AppHandle, show_mini: Option<bool>) -> Result<(), String> {
+async fn enter_lightweight_mode(app: AppHandle, show_mini: Option<bool>) -> Result<(), String> {
     enter_lightweight_mode_internal(&app, show_mini.unwrap_or(true));
     Ok(())
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn open_main_window(
+async fn open_main_window(
     app: AppHandle,
     view: Option<String>,
     node_id: Option<String>,
@@ -431,23 +466,25 @@ fn open_main_window(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn dismiss_mini_window(app: AppHandle) -> Result<(), String> {
+async fn dismiss_mini_window(app: AppHandle) -> Result<(), String> {
     close_mini_window(&app);
     Ok(())
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn mini_ready(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
-    state.mini_ready.store(true, Ordering::Relaxed);
-    if state.mini_pending_show.swap(false, Ordering::Relaxed) {
-        let (x, y) = state
+async fn mini_ready(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    state.mini_ready.store(true, Ordering::SeqCst);
+    if state.mini_pending_show.swap(false, Ordering::SeqCst) {
+        let mini_seq = state.mini_visibility_seq.load(Ordering::SeqCst);
+        let anchor_pos = *state
             .mini_anchor_pos
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .unwrap_or_else(|| compute_mini_position(&app, None));
-        if let Some(window) = app.get_webview_window("mini") {
-            reveal_mini_window(&app, &window, x, y);
-        }
+            .unwrap_or_else(|poison| poison.into_inner());
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let (x, y) = anchor_pos.unwrap_or_else(|| compute_mini_position(&handle, None));
+            reveal_mini_window_blocking(&handle, x, y, mini_seq);
+        });
     }
     Ok(())
 }
@@ -460,7 +497,7 @@ fn set_mini_pinned(state: State<'_, DesktopState>, pinned: bool) -> Result<bool,
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn quit_app(app: AppHandle) -> Result<(), String> {
+async fn quit_app(app: AppHandle) -> Result<(), String> {
     if let Some(state) = app.try_state::<DesktopState>() {
         state.quitting.store(true, Ordering::Relaxed);
         state.runtime.shutdown();
@@ -499,7 +536,7 @@ fn get_runtime_stats(app: AppHandle, state: State<'_, DesktopState>) -> Result<R
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn set_close_to_lightweight(
+async fn set_close_to_lightweight(
     app: AppHandle,
     state: State<'_, DesktopState>,
     enabled: bool,
@@ -513,7 +550,7 @@ fn set_close_to_lightweight(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+async fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
     let mgr = app.autolaunch();
     if enabled {
         mgr.enable().map_err(err)?;
@@ -526,7 +563,7 @@ fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> 
 }
 
 #[tauri::command(rename_all = "camelCase")]
-fn set_desktop_preferences(
+async fn set_desktop_preferences(
     app: AppHandle,
     state: State<'_, DesktopState>,
     close_to_lightweight: Option<bool>,
@@ -897,7 +934,12 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
 }
 
 fn emit_or_warn<T: Serialize + Clone>(app: &AppHandle, name: &str, payload: T) {
-    if app.get_webview_window("main").is_none() && !is_mini_visible(app) {
+    let has_visible_main = app
+        .try_state::<DesktopState>()
+        .map(|state| !state.runtime.is_lightweight_mode())
+        .unwrap_or(true)
+        && app.get_webview_window("main").is_some();
+    if !has_visible_main && !is_mini_visible(app) {
         return;
     }
     if let Err(error) = app.emit(name, payload) {
@@ -1189,98 +1231,109 @@ fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) 
         kvm_enabled,
     };
 
-    let monitor = app.primary_monitor().ok().flatten();
-    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
-    let (screen_x, screen_y, screen_w, screen_h) = if let Some(ref mon) = monitor {
-        let pos = mon.position().to_logical::<f64>(scale);
-        let size = mon.size().to_logical::<f64>(scale);
-        (pos.x, pos.y, size.width, size.height)
-    } else {
-        (0.0, 0.0, 1440.0, 900.0)
-    };
-    let x = screen_x + (screen_w - HUD_WIDTH) / 2.0;
-    let y = (screen_y + screen_h - HUD_HEIGHT - 72.0).max(screen_y + 32.0);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let monitor = handle.primary_monitor().ok().flatten();
+        let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+        let (screen_x, screen_y, screen_w, screen_h) = if let Some(ref mon) = monitor {
+            let pos = mon.position().to_logical::<f64>(scale);
+            let size = mon.size().to_logical::<f64>(scale);
+            (pos.x, pos.y, size.width, size.height)
+        } else {
+            (0.0, 0.0, 1440.0, 900.0)
+        };
+        let x = screen_x + (screen_w - HUD_WIDTH) / 2.0;
+        let y = (screen_y + screen_h - HUD_HEIGHT - 72.0).max(screen_y + 32.0);
 
-    if let Some(window) = app.get_webview_window("hud") {
-        let emit_app = app.clone();
-        let win = window.clone();
-        let _ = window.run_on_main_thread(move || {
-            let _ = win.set_position(LogicalPosition::new(x, y));
-            let _ = win.set_ignore_cursor_events(true);
-            let _ = win.show();
-            let _ = emit_app.emit_to("hud", "mesh:hud", payload);
-        });
-    } else {
-        let mut url = format!(
-            "index.html?mode=hud&name={}&os={}&local={}&kvm={}",
-            encode_query_component(&payload.name),
-            os_kind_str(payload.os),
-            if payload.is_local { "1" } else { "0" },
-            if payload.kvm_enabled { "1" } else { "0" },
-        );
-        if let Some(s) = payload.slot {
-            url.push_str(&format!("&slot={s}"));
-        }
-        #[cfg(target_os = "macos")]
-        url.push_str("&vibrancy=macos");
-
-        let builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App(url.into()))
-            .title("MeshDesk HUD")
-            .inner_size(HUD_WIDTH, HUD_HEIGHT)
-            .position(x, y)
-            .resizable(false)
-            .decorations(false)
-            .always_on_top(true)
-            .focusable(false)
-            .skip_taskbar(true)
-            .transparent(true)
-            .shadow(false)
-            .theme(None)
-            .visible(false);
-
-        #[cfg(target_os = "macos")]
-        let builder = builder
-            .background_color(Color(0, 0, 0, 0))
-            .effects(
-                EffectsBuilder::new()
-                    .effects([Effect::LiquidGlassRegular, Effect::Popover])
-                    .state(EffectState::Active)
-                    .radius(24.0)
-                    .build(),
-            );
-
-        match builder.build() {
-            Ok(window) => {
-                #[cfg(target_os = "macos")]
-                let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-                let win = window.clone();
-                let _ = window.run_on_main_thread(move || {
-                    #[cfg(target_os = "macos")]
-                    apply_macos_rounded_corners_on_main(&win, 24.0);
-                    let _ = win.set_position(LogicalPosition::new(x, y));
-                    let _ = win.set_ignore_cursor_events(true);
-                    let _ = win.show();
-                });
-            }
-            Err(error) => debug!(%error, "create HUD overlay window failed"),
-        }
-    }
-
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1550)).await;
-        let should_destroy = app_handle
+        if let Some(window) = handle.get_webview_window("hud") {
+            let _ = window.set_position(LogicalPosition::new(x, y));
+            let _ = window.set_ignore_cursor_events(true);
+            let _ = window.show();
+            let _ = handle.emit_to("hud", "mesh:hud", payload);
+        } else if handle
             .try_state::<DesktopState>()
-            .map(|st| st.hud_seq.load(Ordering::Relaxed) == seq)
-            .unwrap_or(false);
-        if should_destroy {
-            if let Some(w) = app_handle.get_webview_window("hud") {
-                let win = w.clone();
-                let _ = w.run_on_main_thread(move || {
-                    let _ = win.hide();
-                });
+            .map(|st| {
+                st.hud_creating
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            })
+            .unwrap_or(false)
+        {
+            let _guard = CreationGuard {
+                app: handle.clone(),
+                kind: CreationFlag::Hud,
+            };
+            let mut url = format!(
+                "index.html?mode=hud&name={}&os={}&local={}&kvm={}",
+                encode_query_component(&payload.name),
+                os_kind_str(payload.os),
+                if payload.is_local { "1" } else { "0" },
+                if payload.kvm_enabled { "1" } else { "0" },
+            );
+            if let Some(s) = payload.slot {
+                url.push_str(&format!("&slot={s}"));
+            }
+            #[cfg(target_os = "macos")]
+            url.push_str("&vibrancy=macos");
+
+            let builder = WebviewWindowBuilder::new(&handle, "hud", WebviewUrl::App(url.into()))
+                .title("MeshDesk HUD")
+                .inner_size(HUD_WIDTH, HUD_HEIGHT)
+                .position(x, y)
+                .resizable(false)
+                .decorations(false)
+                .always_on_top(true)
+                .focusable(false)
+                .skip_taskbar(true)
+                .transparent(true)
+                .shadow(false)
+                .theme(None)
+                .visible(false);
+
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .background_color(Color(0, 0, 0, 0))
+                .effects(
+                    EffectsBuilder::new()
+                        .effects([Effect::LiquidGlassRegular, Effect::Popover])
+                        .state(EffectState::Active)
+                        .radius(24.0)
+                        .build(),
+                );
+
+            // IMPORTANT: Always build WebviewWindows directly on a worker thread,
+            // never inside `run_on_main_thread`, to avoid WebView2 COM STA deadlocks.
+            match builder.build() {
+                Ok(window) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+                        let win = window.clone();
+                        let _ = window.run_on_main_thread(move || {
+                            apply_macos_rounded_corners_on_main(&win, 24.0);
+                        });
+                    }
+                    let _ = window.set_position(LogicalPosition::new(x, y));
+                    let _ = window.set_ignore_cursor_events(true);
+                    let _ = window.show();
+                }
+                Err(error) => debug!(%error, "create HUD overlay window failed"),
             }
         }
+
+        let app_handle = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1550)).await;
+            let should_hide = app_handle
+                .try_state::<DesktopState>()
+                .map(|st| st.hud_seq.load(Ordering::Relaxed) == seq)
+                .unwrap_or(false);
+            if should_hide {
+                if let Some(w) = app_handle.get_webview_window("hud") {
+                    let _ = w.hide();
+                }
+            }
+        });
     });
 }
 
@@ -1321,59 +1374,85 @@ fn compute_mini_position(app: &AppHandle, anchor: Option<Rect>) -> (f64, f64) {
 }
 
 fn is_mini_visible(app: &AppHandle) -> bool {
-    app.get_webview_window("mini")
-        .and_then(|window| window.is_visible().ok())
+    app.try_state::<DesktopState>()
+        .map(|state| state.mini_visible.load(Ordering::SeqCst))
         .unwrap_or(false)
 }
 
-fn reveal_mini_window(app: &AppHandle, window: &WebviewWindow, x: f64, y: f64) {
-    if let Some(state) = app.try_state::<DesktopState>() {
-        state.mini_pending_show.store(false, Ordering::Relaxed);
-        *state
-            .mini_opened_at
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
-        let _ = app.emit_to("mini", "mesh:state", state.runtime.state_snapshot());
+fn reveal_mini_window_blocking(app: &AppHandle, x: f64, y: f64, expected_seq: u64) {
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return;
+    };
+    if state.mini_visibility_seq.load(Ordering::SeqCst) != expected_seq {
+        return;
     }
+    let Some(window) = app.get_webview_window("mini") else {
+        return;
+    };
+    state.mini_pending_show.store(false, Ordering::SeqCst);
+    state.mini_visible.store(true, Ordering::SeqCst);
+    *state
+        .mini_opened_at
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+    let _ = app.emit_to("mini", "mesh:state", state.runtime.state_snapshot());
     let _ = app.emit_to("mini", "mini:visibility", true);
-    let win = window.clone();
-    let _ = window.run_on_main_thread(move || {
-        #[cfg(target_os = "macos")]
-        apply_macos_rounded_corners_on_main(&win, 16.0);
-        let _ = win.set_position(LogicalPosition::new(x, y));
-        let _ = win.show();
-        let _ = win.set_focus();
-    });
+    #[cfg(target_os = "macos")]
+    {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            apply_macos_rounded_corners_on_main(&win, 16.0);
+        });
+    }
+    let _ = window.set_position(LogicalPosition::new(x, y));
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
-    let (x, y) = compute_mini_position(app, anchor);
-    if let Some(state) = app.try_state::<DesktopState>() {
+    let mini_seq = app
+        .try_state::<DesktopState>()
+        .map(|state| state.mini_visibility_seq.fetch_add(1, Ordering::SeqCst) + 1)
+        .unwrap_or(1);
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = handle.try_state::<DesktopState>() else {
+            return;
+        };
+        if state.mini_visibility_seq.load(Ordering::SeqCst) != mini_seq {
+            return;
+        }
+        let (x, y) = compute_mini_position(&handle, anchor);
         *state
             .mini_anchor_pos
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some((x, y));
-    }
-    if let Some(window) = app.get_webview_window("mini") {
-        let ready = app
-            .try_state::<DesktopState>()
-            .map(|state| state.mini_ready.load(Ordering::Relaxed))
-            .unwrap_or(true);
-        if ready {
-            reveal_mini_window(app, &window, x, y);
-        } else if let Some(state) = app.try_state::<DesktopState>() {
-            state.mini_pending_show.store(true, Ordering::Relaxed);
+
+        if handle.get_webview_window("mini").is_some() {
+            if state.mini_ready.load(Ordering::SeqCst) {
+                reveal_mini_window_blocking(&handle, x, y, mini_seq);
+            } else {
+                state.mini_pending_show.store(true, Ordering::SeqCst);
+            }
+            return;
         }
-        return;
-    }
 
-    if let Some(state) = app.try_state::<DesktopState>() {
-        state.mini_ready.store(false, Ordering::Relaxed);
-        state.mini_pending_show.store(true, Ordering::Relaxed);
-    }
+        if state
+            .mini_creating
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            state.mini_pending_show.store(true, Ordering::SeqCst);
+            return;
+        }
+        let _guard = CreationGuard {
+            app: handle.clone(),
+            kind: CreationFlag::Mini,
+        };
+        state.mini_ready.store(false, Ordering::SeqCst);
+        state.mini_pending_show.store(true, Ordering::SeqCst);
 
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
         #[cfg(target_os = "macos")]
         let mini_url = "index.html?mode=mini&vibrancy=macos";
         #[cfg(not(target_os = "macos"))]
@@ -1406,12 +1485,17 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
                 );
         }
 
+        // IMPORTANT: Build directly on the blocking worker thread — NEVER inside
+        // `run_on_main_thread` (deadlocks WebView2 COM STA on Windows).
         match builder.build() {
             Ok(window) => {
                 #[cfg(target_os = "macos")]
                 {
                     let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-                    apply_macos_rounded_corners_on_main(&window, 16.0);
+                    let win = window.clone();
+                    let _ = window.run_on_main_thread(move || {
+                        apply_macos_rounded_corners_on_main(&win, 16.0);
+                    });
                 }
                 let _ = window.set_position(LogicalPosition::new(x, y));
                 let app_handle = handle.clone();
@@ -1420,40 +1504,48 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
                     let Some(state) = app_handle.try_state::<DesktopState>() else {
                         return;
                     };
-                    if state.mini_pending_show.swap(false, Ordering::Relaxed) {
-                        state.mini_ready.store(true, Ordering::Relaxed);
+                    if state.mini_visibility_seq.load(Ordering::SeqCst) != mini_seq {
+                        return;
+                    }
+                    if state.mini_pending_show.swap(false, Ordering::SeqCst) {
+                        state.mini_ready.store(true, Ordering::SeqCst);
                         let (fx, fy) = state
                             .mini_anchor_pos
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner())
                             .unwrap_or((x, y));
-                        if let Some(w) = app_handle.get_webview_window("mini") {
-                            reveal_mini_window(&app_handle, &w, fx, fy);
-                        }
+                        let reveal_handle = app_handle.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            reveal_mini_window_blocking(&reveal_handle, fx, fy, mini_seq);
+                        });
                     }
                 });
             }
-            Err(error) => warn!(%error, "create mini control center webview failed"),
+            Err(error) => {
+                state.mini_pending_show.store(false, Ordering::SeqCst);
+                warn!(%error, "create mini control center webview failed");
+            }
         }
     });
 }
 
 fn close_mini_window(app: &AppHandle) {
     if let Some(state) = app.try_state::<DesktopState>() {
-        state.mini_pending_show.store(false, Ordering::Relaxed);
+        state.mini_visibility_seq.fetch_add(1, Ordering::SeqCst);
+        state.mini_pending_show.store(false, Ordering::SeqCst);
+        state.mini_visible.store(false, Ordering::SeqCst);
         *state
             .mini_closed_at
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
     }
-    if let Some(window) = app.get_webview_window("mini") {
-        let win = window.clone();
-        let emit_app = app.clone();
-        let _ = window.run_on_main_thread(move || {
-            let _ = win.hide();
-            let _ = emit_app.emit_to("mini", "mini:visibility", false);
-        });
-    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(window) = handle.get_webview_window("mini") {
+            let _ = window.hide();
+            let _ = handle.emit_to("mini", "mini:visibility", false);
+        }
+    });
     schedule_memory_reclaim(app.clone());
 }
 
@@ -1476,16 +1568,25 @@ fn create_main_window(app: &AppHandle, url: String) -> tauri::Result<WebviewWind
 }
 
 fn enter_lightweight_mode_internal(app: &AppHandle, show_mini: bool) {
-    if let Some(state) = app.try_state::<DesktopState>() {
+    let main_seq = if let Some(state) = app.try_state::<DesktopState>() {
         state.runtime.set_lightweight_mode(true);
-    }
+        state.main_visibility_seq.fetch_add(1, Ordering::SeqCst) + 1
+    } else {
+        1
+    };
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_current = handle
+            .try_state::<DesktopState>()
+            .map(|st| st.main_visibility_seq.load(Ordering::SeqCst) == main_seq)
+            .unwrap_or(true);
+        if !is_current {
+            return;
+        }
         #[cfg(target_os = "windows")]
         {
             if let Some(window) = handle.get_webview_window("main") {
                 let _ = handle.emit_to("main", "mesh:lightweight", true);
-                let _ = window.set_skip_taskbar(true);
                 let _ = window.hide();
             }
         }
@@ -1494,21 +1595,21 @@ fn enter_lightweight_mode_internal(app: &AppHandle, show_mini: bool) {
             if let Some(window) = handle.get_webview_window("main") {
                 let _ = window.destroy();
             }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
         }
         if let Some(hud) = handle.get_webview_window("hud") {
             let _ = hud.hide();
         }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        if let Some(tray) = handle.tray_by_id("meshdesk-tray") {
+            let _ = tray.set_tooltip(Some("MeshDesk · 后台轻量模式 (低内存运行中)"));
+        }
+        if show_mini {
+            open_mini_window(&handle, None);
         }
     });
-    if let Some(tray) = app.tray_by_id("meshdesk-tray") {
-        let _ = tray.set_tooltip(Some("MeshDesk · 后台轻量模式 (低内存运行中)"));
-    }
-    if show_mini {
-        open_mini_window(app, None);
-    }
     schedule_memory_reclaim(app.clone());
     info!(show_mini, "entered lightweight background mode");
 }
@@ -1542,25 +1643,31 @@ fn show_main_window_with_target(
     action: Option<String>,
 ) {
     close_mini_window(app);
-    if let Some(state) = app.try_state::<DesktopState>() {
+    let main_seq = if let Some(state) = app.try_state::<DesktopState>() {
         state.runtime.set_lightweight_mode(false);
-    }
-    if let Some(tray) = app.tray_by_id("meshdesk-tray") {
-        let _ = tray.set_tooltip(Some("MeshDesk"));
-    }
+        state.main_visibility_seq.fetch_add(1, Ordering::SeqCst) + 1
+    } else {
+        1
+    };
 
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_current = handle
+            .try_state::<DesktopState>()
+            .map(|st| st.main_visibility_seq.load(Ordering::SeqCst) == main_seq)
+            .unwrap_or(true);
+        if !is_current {
+            return;
+        }
+        if let Some(tray) = handle.tray_by_id("meshdesk-tray") {
+            let _ = tray.set_tooltip(Some("MeshDesk"));
+        }
         #[cfg(target_os = "macos")]
         {
             let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
         }
         if let Some(window) = handle.get_webview_window("main") {
             let _ = handle.emit_to("main", "mesh:lightweight", false);
-            #[cfg(target_os = "windows")]
-            {
-                let _ = window.set_skip_taskbar(false);
-            }
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
@@ -1578,10 +1685,39 @@ fn show_main_window_with_target(
             return;
         }
 
+        let acquired = handle
+            .try_state::<DesktopState>()
+            .map(|st| {
+                st.main_creating
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            })
+            .unwrap_or(false);
+        if !acquired {
+            return;
+        }
+        let _guard = CreationGuard {
+            app: handle.clone(),
+            kind: CreationFlag::Main,
+        };
+
+        // IMPORTANT: Build directly on the blocking worker thread — NEVER inside
+        // `run_on_main_thread` (deadlocks WebView2 COM STA on Windows).
         match create_main_window(&handle, build_target_url(&view, &node_id, &action)) {
             Ok(window) => {
-                let _ = window.show();
-                let _ = window.set_focus();
+                let still_current = handle
+                    .try_state::<DesktopState>()
+                    .map(|st| st.main_visibility_seq.load(Ordering::SeqCst) == main_seq)
+                    .unwrap_or(true);
+                if still_current {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                } else {
+                    #[cfg(target_os = "windows")]
+                    let _ = window.hide();
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = window.destroy();
+                }
             }
             Err(error) => warn!(%error, "recreate main webview failed"),
         }
@@ -1992,28 +2128,31 @@ fn refresh_tray_icon(app: &AppHandle) {
 }
 
 fn refresh_tray_menu(app: &AppHandle) {
-    refresh_tray_icon(app);
-    let Some(state) = app.try_state::<DesktopState>() else {
-        return;
-    };
-    let next_sig = compute_tray_signature(app, &state);
-    {
-        let mut prev = state
-            .last_tray_signature
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if prev.as_ref() == Some(&next_sig) {
-            return;
-        }
-        *prev = Some(next_sig);
-    }
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(tray) = handle.tray_by_id("meshdesk-tray") {
-            if let Ok(menu) = build_tray_menu(&handle) {
-                let _ = tray.set_menu(Some(menu));
+    tauri::async_runtime::spawn_blocking(move || {
+        refresh_tray_icon(&handle);
+        let Some(state) = handle.try_state::<DesktopState>() else {
+            return;
+        };
+        let next_sig = compute_tray_signature(&handle, &state);
+        {
+            let mut prev = state
+                .last_tray_signature
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if prev.as_ref() == Some(&next_sig) {
+                return;
             }
+            *prev = Some(next_sig);
         }
+        let main_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if let Some(tray) = main_handle.tray_by_id("meshdesk-tray") {
+                if let Ok(menu) = build_tray_menu(&main_handle) {
+                    let _ = tray.set_menu(Some(menu));
+                }
+            }
+        });
     });
 }
 
@@ -2284,8 +2423,14 @@ pub fn run() {
                 last_explicit_focus_at: Mutex::new(None),
                 mini_opened_at: Mutex::new(None),
                 mini_closed_at: Mutex::new(None),
+                mini_visible: AtomicBool::new(false),
                 mini_ready: AtomicBool::new(false),
                 mini_pending_show: AtomicBool::new(false),
+                mini_creating: AtomicBool::new(false),
+                main_creating: AtomicBool::new(false),
+                hud_creating: AtomicBool::new(false),
+                mini_visibility_seq: AtomicU64::new(0),
+                main_visibility_seq: AtomicU64::new(0),
                 mini_anchor_pos: Mutex::new(None),
             });
             #[cfg(target_os = "windows")]
@@ -2297,7 +2442,15 @@ pub fn run() {
             spawn_env_watcher(app.handle().clone());
             build_tray(app)?;
             if start_lightweight {
-                enter_lightweight_mode_internal(app.handle(), false);
+                runtime.set_lightweight_mode(true);
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
+                if let Some(tray) = app.tray_by_id("meshdesk-tray") {
+                    let _ = tray.set_tooltip(Some("MeshDesk · 后台轻量模式 (低内存运行中)"));
+                }
+                schedule_memory_reclaim(app.handle().clone());
             } else if let Ok(main_win) = create_main_window(app.handle(), "index.html".to_string()) {
                 let _ = main_win.show();
                 let _ = main_win.set_focus();

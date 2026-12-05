@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { isTauri } from "./ipc";
 
-export const APP_VERSION = "0.1.9";
+export const APP_VERSION = "0.1.10";
 export const RELEASES_URL = "https://github.com/wumail/meshdesk/releases";
 
 export function useAppVersion(): string {

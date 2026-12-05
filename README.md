@@ -155,7 +155,7 @@ cargo build --release -p meshdesk-agent
 
 ### CI 与签名说明
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) 会在每次推送 `main` 或 `v*` 标签时运行：
+[`.github/workflows/build.yml`](.github/workflows/build.yml) 会在每次推送 `v*` 版本标签或手动触发 `workflow_dispatch` 时运行：
 1. **Windows / macOS**：`npm ci`、`npm run build`、`cargo test --workspace`、`tauri build` 与 `meshdesk-agent`。若仓库配置了 `TAURI_SIGNING_PRIVATE_KEY` Secret，将生成带 Minisign 签名的自动更新产物及 `latest.json`。
 2. **macOS 公证扩展（可选）**：如后续配置了 Apple 开发者账号 Secret（`APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`、`APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`），CI 将自动执行正式 Developer ID 签名与公证。
 3. **Linux**：编译静态/发布版无头 `meshdesk-agent` 并运行全量测试。

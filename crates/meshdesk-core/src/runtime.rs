@@ -2711,27 +2711,38 @@ fn spawn_discovery_loop(
                     let Some(event) = event else { break; };
                     match event {
                         DiscoveryEvent::Found(peer) => {
-                            tracing::info!(peer = %peer.node_id, name = %peer.name, addr = %peer.addr, "discovered peer");
                             let trusted_match = inner_for_task.config.trusted_peer(&peer.node_id);
                             let mut discovered = inner_for_task
                                 .discovered
                                 .lock()
                                 .unwrap_or_else(|poison| poison.into_inner());
-                            if let Some(existing) = discovered
+                            let disc_changed = if let Some(existing) = discovered
                                 .iter_mut()
                                 .find(|existing| existing.node_id == peer.node_id)
                             {
-                                *existing = peer.clone();
+                                if existing == &peer {
+                                    false
+                                } else {
+                                    *existing = peer.clone();
+                                    true
+                                }
                             } else {
                                 discovered.push(peer.clone());
-                            }
+                                true
+                            };
                             drop(discovered);
 
+                            if disc_changed {
+                                tracing::info!(peer = %peer.node_id, name = %peer.name, addr = %peer.addr, "discovered peer");
+                            }
+
+                            let mut trusted_changed = false;
                             if let Some(mut tp) = trusted_match {
                                 let changed = tp.addr != peer.addr
                                     || tp.control_port != peer.control_port
                                     || tp.input_port != peer.input_port;
                                 if changed {
+                                    trusted_changed = true;
                                     tp.addr = peer.addr.clone();
                                     tp.control_port = peer.control_port;
                                     tp.input_port = peer.input_port;
@@ -2757,15 +2768,23 @@ fn spawn_discovery_loop(
                                     });
                                 }
                             }
-                            inner_for_task.emit_state();
+                            if disc_changed || trusted_changed {
+                                inner_for_task.emit_state();
+                            }
                         }
                         DiscoveryEvent::Lost(node_id) => {
-                            inner_for_task
-                                .discovered
-                                .lock()
-                                .unwrap_or_else(|poison| poison.into_inner())
-                                .retain(|peer| peer.node_id != node_id);
-                            inner_for_task.emit_state();
+                            let lost_changed = {
+                                let mut discovered = inner_for_task
+                                    .discovered
+                                    .lock()
+                                    .unwrap_or_else(|poison| poison.into_inner());
+                                let before = discovered.len();
+                                discovered.retain(|peer| peer.node_id != node_id);
+                                discovered.len() != before
+                            };
+                            if lost_changed {
+                                inner_for_task.emit_state();
+                            }
                         }
                     }
                 }
@@ -3392,6 +3411,39 @@ mod tests {
         a.shutdown();
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn duplicate_discovery_event_does_not_mark_changed() {
+        let mut list: Vec<DiscoveredPeer> = Vec::new();
+        let peer = DiscoveredPeer {
+            node_id: "p1".into(),
+            name: "WinPC".into(),
+            os: OsKind::Windows,
+            role: NodeRole::Desktop,
+            addr: "192.168.31.101".into(),
+            control_port: DEFAULT_CONTROL_PORT,
+            input_port: DEFAULT_INPUT_PORT,
+            fingerprint: "fp".into(),
+        };
+        let insert = |items: &mut Vec<DiscoveredPeer>, p: &DiscoveredPeer| -> bool {
+            if let Some(ex) = items.iter_mut().find(|e| e.node_id == p.node_id) {
+                if ex == p {
+                    false
+                } else {
+                    *ex = p.clone();
+                    true
+                }
+            } else {
+                items.push(p.clone());
+                true
+            }
+        };
+        assert!(insert(&mut list, &peer));
+        assert!(!insert(&mut list, &peer));
+        let mut changed_peer = peer.clone();
+        changed_peer.addr = "192.168.31.102".into();
+        assert!(insert(&mut list, &changed_peer));
     }
 }
 

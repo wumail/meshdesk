@@ -203,6 +203,21 @@ pub fn release_process_memory() {
             malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessWorkingSetSize(
+                h_process: *mut std::ffi::c_void,
+                dw_minimum_working_set_size: usize,
+                dw_maximum_working_set_size: usize,
+            ) -> i32;
+        }
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
 }
 
 #[cfg(test)]

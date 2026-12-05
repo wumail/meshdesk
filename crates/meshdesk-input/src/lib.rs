@@ -20,10 +20,11 @@ pub use keymap::{
     CGKeyCode, WinKeyCode, ALL_LOGICAL_KEYS,
 };
 pub use platform::{
-    capabilities, create_capture, create_injector, default_capture, default_injector,
-    detect_displays, handoff_existing_non_elevated_instance, has_accessibility_permission,
-    is_elevated, local_os, relaunch_as_admin, request_accessibility_permission, CapturedInput,
-    InputCapture, InputInjector, NullCapture, NullInjector, PlatformCapabilities,
+    allow_non_elevated_single_instance_wakeup, capabilities, create_capture, create_injector,
+    default_capture, default_injector, detect_displays, handoff_existing_non_elevated_instance,
+    has_accessibility_permission, is_elevated, local_os, relaunch_as_admin,
+    request_accessibility_permission, CapturedInput, InputCapture, InputInjector, NullCapture,
+    NullInjector, PlatformCapabilities,
 };
 pub use remap::{
     default_matrix_config, hotkey_slot_from_key, is_panic_hotkey, swap_modifiers, RemapEngine,

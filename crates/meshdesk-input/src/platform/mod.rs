@@ -176,6 +176,19 @@ pub fn handoff_existing_non_elevated_instance(identifier: &str) -> bool {
     }
 }
 
+/// Allow non-elevated launches to wake an elevated Windows background instance
+/// through `tauri_plugin_single_instance`'s `WM_COPYDATA` window.
+pub fn allow_non_elevated_single_instance_wakeup(identifier: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::allow_non_elevated_single_instance_wakeup(identifier);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = identifier;
+    }
+}
+
 /// Whether the process is running elevated (Windows) / trusted for
 /// accessibility (macOS).
 pub fn is_elevated() -> bool {

@@ -166,6 +166,7 @@ extern "C" {
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGAssociateMouseAndMouseCursorPosition(connected: c_int) -> c_int;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> c_int;
+    fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> c_int;
 
     fn CGMainDisplayID() -> CGDirectDisplayID;
 }
@@ -179,9 +180,33 @@ extern "C" {
     ) -> c_int;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
+    fn CGDisplayHideCursor(display: CGDirectDisplayID) -> c_int;
+    fn CGDisplayShowCursor(display: CGDirectDisplayID) -> c_int;
+    fn CGSMainConnectionID() -> u32;
+    fn CGSSetConnectionProperty(
+        cid: u32,
+        target_cid: u32,
+        key: CFStringRef,
+        value: CFTypeRef,
+    ) -> c_int;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
     static kCGWindowOwnerName: CFStringRef;
     static kCGWindowLayer: CFStringRef;
+}
+
+fn enable_background_cursor_control() {
+    unsafe {
+        let key = CFString::new("SetsCursorInBackground");
+        let val = CFBoolean::true_value();
+        let cid = CGSMainConnectionID();
+        let _ = CGSSetConnectionProperty(
+            cid,
+            cid,
+            key.as_concrete_TypeRef().cast(),
+            val.as_CFTypeRef(),
+        );
+        let _ = CGSetLocalEventsSuppressionInterval(0.0);
+    }
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -395,6 +420,9 @@ struct CaptureState {
     run_loop: AtomicUsize,
     tap: AtomicUsize,
     last_location: Mutex<CGPoint>,
+    cursor_hidden: AtomicBool,
+    park_point: Mutex<CGPoint>,
+    last_park_reassert: Mutex<Instant>,
     modifier_down: Mutex<BTreeMap<u16, bool>>,
     esc_taps: Mutex<Vec<Instant>>,
     app_cache: Mutex<Option<(Option<String>, Instant)>>,
@@ -412,10 +440,29 @@ impl CaptureState {
             run_loop: AtomicUsize::new(0),
             tap: AtomicUsize::new(0),
             last_location: Mutex::new(CGPoint::default()),
+            cursor_hidden: AtomicBool::new(false),
+            park_point: Mutex::new(CGPoint::default()),
+            last_park_reassert: Mutex::new(Instant::now()),
             modifier_down: Mutex::new(BTreeMap::new()),
             esc_taps: Mutex::new(Vec::with_capacity(4)),
             app_cache: Mutex::new(None),
             bounds_cache: Mutex::new(None),
+        }
+    }
+
+    fn hide_cursor_if_needed(&self) {
+        if !self.cursor_hidden.swap(true, Ordering::SeqCst) {
+            unsafe {
+                let _ = CGDisplayHideCursor(CGMainDisplayID());
+            }
+        }
+    }
+
+    fn show_cursor_if_needed(&self) {
+        if self.cursor_hidden.swap(false, Ordering::SeqCst) {
+            unsafe {
+                let _ = CGDisplayShowCursor(CGMainDisplayID());
+            }
         }
     }
 
@@ -566,15 +613,19 @@ impl InputCapture for MacInputCapture {
         self.state.modifier_down.lock().clear();
         self.state.esc_taps.lock().clear();
         if active {
+            enable_background_cursor_control();
+            let park = MacInputInjector::current_location();
+            *self.state.park_point.lock() = park;
+            *self.state.last_park_reassert.lock() = Instant::now();
+            self.state.hide_cursor_if_needed();
             unsafe {
-                // Keep cursor parked cleanly without snapping to screen center;
-                // disconnecting cursor association delivers pure HID deltas.
                 CGAssociateMouseAndMouseCursorPosition(0);
             }
         } else {
             unsafe {
                 CGAssociateMouseAndMouseCursorPosition(1);
             }
+            self.state.show_cursor_if_needed();
         }
     }
 
@@ -589,6 +640,7 @@ impl InputCapture for MacInputCapture {
         };
         self.state.warping.store(true, Ordering::SeqCst);
         unsafe {
+            let _ = CGSetLocalEventsSuppressionInterval(0.0);
             CGWarpMouseCursorPosition(pt);
             CGAssociateMouseAndMouseCursorPosition(1);
         }
@@ -607,11 +659,11 @@ impl InputCapture for MacInputCapture {
         if let Some(handle) = self.thread.lock().take() {
             let _ = handle.join();
         }
-        if self.state.remote.swap(false, Ordering::SeqCst) {
-            unsafe {
-                CGAssociateMouseAndMouseCursorPosition(1);
-            }
+        let _ = self.state.remote.swap(false, Ordering::SeqCst);
+        unsafe {
+            CGAssociateMouseAndMouseCursorPosition(1);
         }
+        self.state.show_cursor_if_needed();
         *self.state.callback.lock() = None;
         self.reclaim_raw_state();
     }
@@ -750,6 +802,7 @@ unsafe extern "C" fn event_tap_callback(
                 unsafe {
                     CGAssociateMouseAndMouseCursorPosition(1);
                 }
+                state.show_cursor_if_needed();
                 state.emit(InputEvent::ReleaseAll, false);
                 state.emit(InputEvent::LeaveFocus, false);
                 return ptr::null_mut();
@@ -799,6 +852,21 @@ unsafe extern "C" fn event_tap_callback(
             let dy = unsafe { CGEventGetIntegerValueField(event, kCGMouseEventDeltaY) } as i32;
             if dx != 0 || dy != 0 {
                 state.emit(InputEvent::MouseMoveRel { dx, dy }, false);
+            }
+            let park = *state.park_point.lock();
+            let loc = unsafe { CGEventGetLocation(event) };
+            if (loc.x - park.x).abs() > 8.0 || (loc.y - park.y).abs() > 8.0 {
+                let mut last = state.last_park_reassert.lock();
+                if last.elapsed() >= Duration::from_millis(40) {
+                    *last = Instant::now();
+                    drop(last);
+                    state.warping.store(true, Ordering::SeqCst);
+                    unsafe {
+                        CGWarpMouseCursorPosition(park);
+                        CGAssociateMouseAndMouseCursorPosition(0);
+                    }
+                    state.warping.store(false, Ordering::SeqCst);
+                }
             }
             ptr::null_mut()
         }
@@ -866,6 +934,7 @@ unsafe extern "C" fn event_tap_callback(
                     unsafe {
                         CGAssociateMouseAndMouseCursorPosition(1);
                     }
+                    state.show_cursor_if_needed();
                     state.emit(InputEvent::LeaveFocus, false);
                     return ptr::null_mut();
                 }
@@ -1213,7 +1282,16 @@ impl InputInjector for MacInputInjector {
                     },
                     bounds,
                 );
-                self.warp_and_post_move(point, 0, 0);
+                let (dx, dy) = {
+                    let prev = self.state.last_cursor.lock();
+                    match *prev {
+                        Some((p, at)) if at.elapsed() < Duration::from_millis(250) => {
+                            ((point.x - p.x).round() as i32, (point.y - p.y).round() as i32)
+                        }
+                        _ => (0, 0),
+                    }
+                };
+                self.warp_and_post_move(point, dx, dy);
             }
             InputEvent::MouseButton { button, down } => {
                 self.inject_button(*button, *down);

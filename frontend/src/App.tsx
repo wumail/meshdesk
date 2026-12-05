@@ -36,6 +36,7 @@ function AppContent() {
   const [pairingPeer, setPairingPeer] = useState<DiscoveredPeer | null>(null);
   const [terminalRequest, setTerminalRequest] = useState<TerminalRequest | null>(null);
   const [runtimeStats, setRuntimeStats] = useState<RuntimeStats | null>(null);
+  const [lightweightHidden, setLightweightHidden] = useState(false);
   const requestSeq = useRef(0);
 
   const updater = useAppUpdater({
@@ -170,6 +171,33 @@ function AppContent() {
   }, [runtimeStats?.autostartEnabled, toast]);
 
   useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<boolean>("mesh:lightweight", (event) => {
+          if (cancelled) return;
+          const hidden = Boolean(event.payload);
+          setLightweightHidden(hidden);
+          if (!hidden) {
+            void refresh();
+          }
+        }),
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    if (lightweightHidden) return;
     let cancelled = false;
     const poll = () => {
       void api
@@ -185,7 +213,7 @@ function AppContent() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [lightweightHidden]);
 
   useEffect(() => {
     if (!isTauri) return;
@@ -249,6 +277,10 @@ function AppContent() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [execute]);
+
+  if (lightweightHidden) {
+    return <div className="h-screen w-screen bg-transparent" />;
+  }
 
   if (!snapshot && loading) {
     return (

@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import type { ClipboardSyncMode } from "../types/mesh";
 import { api, isTauri, listenFileDropEvents, type RuntimeStats } from "../lib/ipc";
-import { APP_VERSION } from "../lib/updater";
+import { useAppVersion } from "../lib/updater";
 import { clipboardModeLabel, cn, copyText, osLabel } from "../lib/utils";
 import { useMesh } from "../store/MeshProvider";
 import { BrandMark } from "../components/BrandMark";
@@ -30,6 +30,7 @@ import { Switch } from "../components/ui";
 
 export function MiniControlCenter() {
   const { snapshot, loading, execute, refresh, toast } = useMesh();
+  const appVersion = useAppVersion();
   const [stats, setStats] = useState<RuntimeStats | null>(null);
   const [pinned, setPinned] = useState(false);
   const [dropHoverNodeId, setDropHoverNodeId] = useState<string | null>(null);
@@ -652,7 +653,7 @@ export function MiniControlCenter() {
           title="检查应用更新"
         >
           <ArrowDownToLine size={11} />
-          <span className="mono text-[11px]">v{APP_VERSION}</span>
+          <span className="mono text-[11px]">v{appVersion}</span>
         </button>
 
         <button

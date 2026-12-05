@@ -597,7 +597,13 @@ impl TopologyRouter {
         ny: i32,
         hyst: i32,
     ) -> Option<StepResult> {
-        let dz = self.corner_deadzone_px.min(current.height / 4);
+        // Apply corner dead-zone only when leaving the local machine; returning
+        // from a remote node must always succeed anywhere along the shared edge.
+        let dz = if current_id == self.local_node_id {
+            self.corner_deadzone_px.min(current.height / 4)
+        } else {
+            0
+        };
         if dz > 0 && (ny < current.y + dz || ny >= current.bottom() - dz) {
             return None;
         }
@@ -624,7 +630,11 @@ impl TopologyRouter {
         ny: i32,
         hyst: i32,
     ) -> Option<StepResult> {
-        let dz = self.corner_deadzone_px.min(current.width / 4);
+        let dz = if current_id == self.local_node_id {
+            self.corner_deadzone_px.min(current.width / 4)
+        } else {
+            0
+        };
         if dz > 0 && (nx < current.x + dz || nx >= current.right() - dz) {
             return None;
         }
@@ -659,7 +669,12 @@ impl TopologyRouter {
                 ((along - target.x) as f32 / target.width.max(1) as f32).clamp(0.0, 1.0)
             }
         };
-        let pixel = entry_pixel(target, edge, norm, hyst);
+        let inset = if target_id == self.local_node_id {
+            hyst.max(24)
+        } else {
+            hyst
+        };
+        let pixel = entry_pixel(target, edge, norm, inset);
         let boundary = match edge {
             EdgeSide::Left => target.x,
             EdgeSide::Right => target.right(),
@@ -1140,5 +1155,22 @@ mod tests {
         assert_eq!(router.focused_node_id(), "mac");
         assert!(router.is_local_focused());
         assert!(!router.focus_node("win"));
+    }
+
+    #[test]
+    fn returning_from_remote_ignores_corner_deadzone_and_lands_24px_inside_local() {
+        let mut router = three_node_router();
+        assert!(router.focus_node("win"));
+        let win = router.node_bounds("win").unwrap();
+        let mac = router.node_bounds("mac").unwrap();
+
+        // Push left inside the top 8px corner of remote "win" — must STILL cross back to local.
+        router.set_cursor(win.x, win.y + 8);
+        let step = router.step_cursor(-10, 0);
+        assert!(step.changed);
+        assert_eq!(step.focused_node_id, "mac");
+        assert_eq!(step.crossed_edge, Some(EdgeSide::Right));
+        // Lands at least 24px inside local mac's right edge, well clear of edge-probe zone.
+        assert!(step.cursor.0 <= mac.right() - 1 - 24);
     }
 }

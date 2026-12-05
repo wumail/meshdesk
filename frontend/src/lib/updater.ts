@@ -2,8 +2,26 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { isTauri } from "./ipc";
 
-export const APP_VERSION = "0.1.7";
+export const APP_VERSION = "0.1.9";
 export const RELEASES_URL = "https://github.com/wumail/meshdesk/releases";
+
+export function useAppVersion(): string {
+  const [version, setVersion] = useState(APP_VERSION);
+  useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    void import("@tauri-apps/api/app")
+      .then(({ getVersion }) => getVersion())
+      .then((v) => {
+        if (!cancelled && v) setVersion(v);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return version;
+}
 
 export type UpdaterStatus =
   | "idle"
@@ -58,6 +76,7 @@ export function useAppUpdater({
   onAvailable?: (version: string) => void;
   onError?: (message: string) => void;
 } = {}): UseAppUpdaterResult {
+  const liveVersion = useAppVersion();
   const [state, setState] = useState<UpdaterSnapshot>({
     status: "idle",
     currentVersion: APP_VERSION,
@@ -71,6 +90,12 @@ export function useAppUpdater({
     checkedAt: null,
     isPreview: !isTauri,
   });
+
+  useEffect(() => {
+    setState((prev) =>
+      prev.currentVersion === liveVersion ? prev : { ...prev, currentVersion: liveVersion },
+    );
+  }, [liveVersion]);
 
   const pendingUpdate = useRef<Update | null>(null);
   const checkingRef = useRef(false);

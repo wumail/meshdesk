@@ -172,6 +172,30 @@ pub fn handoff_existing_non_elevated_instance(identifier: &str) -> bool {
     }
 }
 
+/// Allow non-elevated second launches (clicking the desktop shortcut or
+/// Start Menu icon) to send `WM_COPYDATA` wake-up messages into an elevated
+/// background instance despite UIPI isolation.
+pub fn allow_non_elevated_single_instance_wakeup(identifier: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ChangeWindowMessageFilterEx(
+            hwnd: HWND,
+            message: u32,
+            action: u32,
+            p_change_filter_struct: *mut c_void,
+        ) -> i32;
+    }
+    const MSGFLT_ALLOW: u32 = 1;
+    unsafe {
+        let class_name = to_wide_null(&format!("{identifier}-sic"));
+        let window_name = to_wide_null(&format!("{identifier}-siw"));
+        let hwnd = FindWindowW(class_name.as_ptr(), window_name.as_ptr());
+        if !hwnd.is_null() {
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, ptr::null_mut());
+        }
+    }
+}
+
 fn fallback_display() -> DisplayRect {
     DisplayRect {
         id: "win-fallback".to_string(),

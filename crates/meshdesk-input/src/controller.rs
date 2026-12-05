@@ -20,7 +20,8 @@ use crate::platform::{self, CapturedInput, InputCapture, InputInjector};
 use crate::remap::{default_matrix_config, is_panic_hotkey, RemapEngine, StuckKeyGuard};
 use crate::topology::{StepResult, TopologyRouter};
 
-const REMOTE_ECHO_GUARD: Duration = Duration::from_millis(400);
+const REMOTE_ECHO_GUARD: Duration = Duration::from_millis(750);
+const LOCAL_EDGE_REENTRY_COOLDOWN: Duration = Duration::from_millis(280);
 
 /// One remapped outbound event together with the exact peer node ID that
 /// should receive it (ensuring `ReleaseAll`/`LeaveFocus` go to the previous
@@ -45,6 +46,9 @@ pub struct KvmController {
     rx: Option<Receiver<CapturedInput>>,
     outbound: Vec<OutboundInput>,
     last_remote_input: Mutex<Option<Instant>>,
+    step_rem_x: f32,
+    step_rem_y: f32,
+    last_edge_switch_at: Option<Instant>,
 }
 
 impl KvmController {
@@ -102,6 +106,9 @@ impl KvmController {
             rx: None,
             outbound: Vec::new(),
             last_remote_input: Mutex::new(None),
+            step_rem_x: 0.0,
+            step_rem_y: 0.0,
+            last_edge_switch_at: None,
         };
         controller.refresh_focus_runtime();
         controller
@@ -243,9 +250,20 @@ impl KvmController {
                 .lock()
                 .map(|at| at.elapsed() < REMOTE_ECHO_GUARD)
                 .unwrap_or(false);
-            if !suppressed_by_remote && self.kvm_enabled && self.router.is_local_focused() {
+            let suppressed_by_cooldown = self
+                .last_edge_switch_at
+                .map(|at| at.elapsed() < LOCAL_EDGE_REENTRY_COOLDOWN)
+                .unwrap_or(false);
+            if !suppressed_by_remote
+                && !suppressed_by_cooldown
+                && self.kvm_enabled
+                && self.router.is_local_focused()
+            {
                 let step = self.router.handle_local_cursor(lx, ly, *dx, *dy);
                 if step.changed {
+                    self.last_edge_switch_at = Some(Instant::now());
+                    self.step_rem_x = 0.0;
+                    self.step_rem_y = 0.0;
                     self.refresh_focus_runtime();
                     if let (Some(edge), Some(norm_pos)) = (step.crossed_edge, step.norm_pos) {
                         self.push_outbound(
@@ -349,6 +367,9 @@ impl KvmController {
         let old = self.router.focused_node_id().to_string();
         let step = self.router.step_cursor(dx, dy);
         if step.changed {
+            self.last_edge_switch_at = Some(Instant::now());
+            self.step_rem_x = 0.0;
+            self.step_rem_y = 0.0;
             if was_remote {
                 self.append_release_active_to(&old);
             }
@@ -535,10 +556,36 @@ impl KvmController {
         if !self.is_remote_focused() {
             return;
         }
-        let step = self.step_cursor(dx, dy);
+        let target = self.router.focused_node_id().to_string();
+        let ratio = match (
+            self.router.node_bounds(&target),
+            self.router.node_bounds(self.router.local_node_id()),
+        ) {
+            (Some(target_b), Some(local_b)) if local_b.height > 0 => {
+                (target_b.height as f32 / local_b.height as f32).clamp(0.5, 2.5)
+            }
+            _ => 1.0,
+        };
+        self.step_rem_x += dx as f32 * ratio;
+        self.step_rem_y += dy as f32 * ratio;
+        let sdx = self.step_rem_x.trunc() as i32;
+        let sdy = self.step_rem_y.trunc() as i32;
+        self.step_rem_x -= sdx as f32;
+        self.step_rem_y -= sdy as f32;
+        if sdx == 0 && sdy == 0 {
+            return;
+        }
+        let step = self.step_cursor(sdx, sdy);
         if !step.changed {
-            let target = self.router.focused_node_id().to_string();
-            self.push_outbound(target, InputEvent::MouseMoveRel { dx, dy });
+            if let Some(bounds) = self.router.node_bounds(&target) {
+                let (cx, cy) = self.router.cursor();
+                let nx = ((cx - bounds.x) as f32 / (bounds.width - 1).max(1) as f32).clamp(0.0, 1.0);
+                let ny =
+                    ((cy - bounds.y) as f32 / (bounds.height - 1).max(1) as f32).clamp(0.0, 1.0);
+                self.push_outbound(target, InputEvent::MouseMoveAbs { nx, ny });
+            } else {
+                self.push_outbound(target, InputEvent::MouseMoveRel { dx: sdx, dy: sdy });
+            }
         }
     }
 
@@ -1059,6 +1106,33 @@ mod tests {
         let mac = c.router().node_bounds("mac").unwrap();
         let out = c.handle_captured(CapturedInput::local_move(mac.width - 1, mac.center().1, 10, 0));
         assert!(out.is_empty());
+        assert!(c.router().is_local_focused());
+    }
+
+    #[test]
+    fn remote_mouse_move_emits_lockstep_absolute_and_return_has_cooldown() {
+        let mut c = controller();
+        let mac = c.router().node_bounds("mac").unwrap();
+        // Cross from mac -> win.
+        let cross = c.handle_captured(CapturedInput::local_move(mac.width - 1, mac.center().1, 12, 0));
+        assert!(cross.iter().any(|e| matches!(e, InputEvent::EnterEdge { .. })));
+        assert_eq!(c.router().focused_node_id(), "win");
+
+        // Relative move while focused on remote emits MouseMoveAbs in lock-step.
+        let out = c.handle_captured(CapturedInput::new(InputEvent::MouseMoveRel { dx: 30, dy: 10 }));
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], InputEvent::MouseMoveAbs { .. }));
+
+        // Return across left edge back to local mac -> triggers cooldown.
+        let win = c.router().node_bounds("win").unwrap();
+        c.router_mut().set_cursor(win.x, win.center().1);
+        let ret = c.handle_captured(CapturedInput::new(InputEvent::MouseMoveRel { dx: -30, dy: 0 }));
+        assert!(ret.iter().any(|e| matches!(e, InputEvent::LeaveFocus)));
+        assert!(c.router().is_local_focused());
+
+        // Immediate jitter at mac's right edge within 280ms must NOT bounce back to win.
+        let rebound = c.handle_captured(CapturedInput::local_move(mac.width - 1, mac.center().1, 6, 0));
+        assert!(rebound.is_empty());
         assert!(c.router().is_local_focused());
     }
 }

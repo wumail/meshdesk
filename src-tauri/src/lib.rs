@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use meshdesk_core::telemetry::{current_process_rss_mb, release_process_memory};
@@ -52,6 +52,7 @@ pub struct DesktopState {
     show_switch_hud: AtomicBool,
     hud_seq: AtomicU64,
     last_tray_active: AtomicBool,
+    last_tray_signature: Mutex<Option<TrayMenuSignature>>,
     last_hud_state: Mutex<Option<(String, bool)>>,
     last_explicit_focus_at: Mutex<Option<Instant>>,
     mini_opened_at: Mutex<Option<Instant>>,
@@ -701,16 +702,32 @@ fn apply_panic_release(state: &DesktopState) {
 fn coalesce_outbound_inputs(events: Vec<OutboundInput>) -> Vec<OutboundInput> {
     let mut out: Vec<OutboundInput> = Vec::with_capacity(events.len());
     for item in events {
-        if let (Some(last), InputEvent::MouseMoveRel { dx, dy }) = (out.last_mut(), &item.event) {
+        if let Some(last) = out.last_mut() {
             if last.target_node_id == item.target_node_id {
-                if let InputEvent::MouseMoveRel {
-                    dx: ref mut ldx,
-                    dy: ref mut ldy,
-                } = last.event
-                {
-                    *ldx = ldx.saturating_add(*dx);
-                    *ldy = ldy.saturating_add(*dy);
-                    continue;
+                match (&mut last.event, &item.event) {
+                    (
+                        InputEvent::MouseMoveRel {
+                            dx: ref mut ldx,
+                            dy: ref mut ldy,
+                        },
+                        InputEvent::MouseMoveRel { dx, dy },
+                    ) => {
+                        *ldx = ldx.saturating_add(*dx);
+                        *ldy = ldy.saturating_add(*dy);
+                        continue;
+                    }
+                    (
+                        InputEvent::MouseMoveAbs {
+                            nx: ref mut lnx,
+                            ny: ref mut lny,
+                        },
+                        InputEvent::MouseMoveAbs { nx, ny },
+                    ) => {
+                        *lnx = *nx;
+                        *lny = *ny;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1120,19 +1137,15 @@ fn apply_macos_rounded_corners_on_main(win: &WebviewWindow, radius: f64) {
     ns_window.invalidateShadow();
 }
 
-#[cfg(target_os = "macos")]
-fn apply_macos_rounded_corners(window: &WebviewWindow, radius: f64) {
-    let win = window.clone();
-    let _ = window.run_on_main_thread(move || {
-        apply_macos_rounded_corners_on_main(&win, radius);
-    });
-}
-
-fn schedule_memory_reclaim_and_tray_refresh(app: AppHandle) {
+fn schedule_memory_reclaim(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(450)).await;
+        if let Some(state) = app.try_state::<DesktopState>() {
+            if state.quitting.load(Ordering::Relaxed) {
+                return;
+            }
+        }
         release_process_memory();
-        refresh_tray_menu(&app);
     });
 }
 
@@ -1189,10 +1202,14 @@ fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) 
     let y = (screen_y + screen_h - HUD_HEIGHT - 72.0).max(screen_y + 32.0);
 
     if let Some(window) = app.get_webview_window("hud") {
-        let _ = window.set_position(LogicalPosition::new(x, y));
-        let _ = window.set_ignore_cursor_events(true);
-        let _ = window.show();
-        let _ = app.emit_to("hud", "mesh:hud", payload);
+        let emit_app = app.clone();
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let _ = win.set_position(LogicalPosition::new(x, y));
+            let _ = win.set_ignore_cursor_events(true);
+            let _ = win.show();
+            let _ = emit_app.emit_to("hud", "mesh:hud", payload);
+        });
     } else {
         let mut url = format!(
             "index.html?mode=hud&name={}&os={}&local={}&kvm={}",
@@ -1258,7 +1275,10 @@ fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) 
             .unwrap_or(false);
         if should_destroy {
             if let Some(w) = app_handle.get_webview_window("hud") {
-                let _ = w.destroy();
+                let win = w.clone();
+                let _ = w.run_on_main_thread(move || {
+                    let _ = win.hide();
+                });
             }
         }
     });
@@ -1352,67 +1372,70 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
         state.mini_pending_show.store(true, Ordering::Relaxed);
     }
 
-    #[cfg(target_os = "macos")]
-    let mini_url = "index.html?mode=mini&vibrancy=macos";
-    #[cfg(not(target_os = "macos"))]
-    let mini_url = "index.html?mode=mini";
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        let mini_url = "index.html?mode=mini&vibrancy=macos";
+        #[cfg(not(target_os = "macos"))]
+        let mini_url = "index.html?mode=mini";
 
-    #[allow(unused_mut)]
-    let mut builder = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App(mini_url.into()))
-        .title("MeshDesk 轻量控制台")
-        .inner_size(MINI_WIDTH, MINI_HEIGHT)
-        .position(x, y)
-        .resizable(false)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .theme(None)
-        .shadow(true)
-        .visible(false);
+        #[allow(unused_mut)]
+        let mut builder = WebviewWindowBuilder::new(&handle, "mini", WebviewUrl::App(mini_url.into()))
+            .title("MeshDesk 轻量控制台")
+            .inner_size(MINI_WIDTH, MINI_HEIGHT)
+            .position(x, y)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .theme(None)
+            .shadow(true)
+            .visible(false);
 
-    #[cfg(target_os = "macos")]
-    {
-        builder = builder
-            .transparent(true)
-            .background_color(Color(0, 0, 0, 0))
-            .effects(
-                EffectsBuilder::new()
-                    .effects([Effect::LiquidGlassRegular, Effect::Popover])
-                    .state(EffectState::Active)
-                    .radius(16.0)
-                    .build(),
-            );
-    }
-
-    match builder.build() {
-        Ok(window) => {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-                apply_macos_rounded_corners(&window, 16.0);
-            }
-            let _ = window.set_position(LogicalPosition::new(x, y));
-            let app_handle = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(650)).await;
-                let Some(state) = app_handle.try_state::<DesktopState>() else {
-                    return;
-                };
-                if state.mini_pending_show.swap(false, Ordering::Relaxed) {
-                    state.mini_ready.store(true, Ordering::Relaxed);
-                    let (fx, fy) = state
-                        .mini_anchor_pos
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .unwrap_or((x, y));
-                    if let Some(w) = app_handle.get_webview_window("mini") {
-                        reveal_mini_window(&app_handle, &w, fx, fy);
-                    }
-                }
-            });
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder
+                .transparent(true)
+                .background_color(Color(0, 0, 0, 0))
+                .effects(
+                    EffectsBuilder::new()
+                        .effects([Effect::LiquidGlassRegular, Effect::Popover])
+                        .state(EffectState::Active)
+                        .radius(16.0)
+                        .build(),
+                );
         }
-        Err(error) => warn!(%error, "create mini control center webview failed"),
-    }
+
+        match builder.build() {
+            Ok(window) => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+                    apply_macos_rounded_corners_on_main(&window, 16.0);
+                }
+                let _ = window.set_position(LogicalPosition::new(x, y));
+                let app_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    let Some(state) = app_handle.try_state::<DesktopState>() else {
+                        return;
+                    };
+                    if state.mini_pending_show.swap(false, Ordering::Relaxed) {
+                        state.mini_ready.store(true, Ordering::Relaxed);
+                        let (fx, fy) = state
+                            .mini_anchor_pos
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .unwrap_or((x, y));
+                        if let Some(w) = app_handle.get_webview_window("mini") {
+                            reveal_mini_window(&app_handle, &w, fx, fy);
+                        }
+                    }
+                });
+            }
+            Err(error) => warn!(%error, "create mini control center webview failed"),
+        }
+    });
 }
 
 fn close_mini_window(app: &AppHandle) {
@@ -1424,9 +1447,14 @@ fn close_mini_window(app: &AppHandle) {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
     }
     if let Some(window) = app.get_webview_window("mini") {
-        let _ = window.hide();
-        let _ = app.emit_to("mini", "mini:visibility", false);
+        let win = window.clone();
+        let emit_app = app.clone();
+        let _ = window.run_on_main_thread(move || {
+            let _ = win.hide();
+            let _ = emit_app.emit_to("mini", "mini:visibility", false);
+        });
     }
+    schedule_memory_reclaim(app.clone());
 }
 
 fn create_main_window(app: &AppHandle, url: String) -> tauri::Result<WebviewWindow> {
@@ -1451,22 +1479,38 @@ fn enter_lightweight_mode_internal(app: &AppHandle, show_mini: bool) {
     if let Some(state) = app.try_state::<DesktopState>() {
         state.runtime.set_lightweight_mode(true);
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.clear_all_browsing_data();
-        let _ = window.destroy();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = handle.emit_to("main", "mesh:lightweight", true);
+                let _ = window.set_skip_taskbar(true);
+                let _ = window.hide();
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = window.destroy();
+            }
+        }
+        if let Some(hud) = handle.get_webview_window("hud") {
+            let _ = hud.hide();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        }
+    });
     if let Some(tray) = app.tray_by_id("meshdesk-tray") {
         let _ = tray.set_tooltip(Some("MeshDesk · 后台轻量模式 (低内存运行中)"));
     }
     if show_mini {
         open_mini_window(app, None);
     }
-    schedule_memory_reclaim_and_tray_refresh(app.clone());
-    info!(show_mini, "entered lightweight background mode (main WebView released)");
+    schedule_memory_reclaim(app.clone());
+    info!(show_mini, "entered lightweight background mode");
 }
 
 fn build_target_url(
@@ -1501,43 +1545,131 @@ fn show_main_window_with_target(
     if let Some(state) = app.try_state::<DesktopState>() {
         state.runtime.set_lightweight_mode(false);
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
-    }
     if let Some(tray) = app.tray_by_id("meshdesk-tray") {
         let _ = tray.set_tooltip(Some("MeshDesk"));
     }
 
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-        if view.is_some() || node_id.is_some() || action.is_some() {
-            let _ = app.emit_to(
-                "main",
-                "mesh:navigate",
-                NavigatePayload {
-                    view,
-                    node_id,
-                    action,
-                },
-            );
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
         }
-        return;
-    }
-
-    match create_main_window(app, build_target_url(&view, &node_id, &action)) {
-        Ok(window) => {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = handle.emit_to("main", "mesh:lightweight", false);
+            #[cfg(target_os = "windows")]
+            {
+                let _ = window.set_skip_taskbar(false);
+            }
+            let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
+            if view.is_some() || node_id.is_some() || action.is_some() {
+                let _ = handle.emit_to(
+                    "main",
+                    "mesh:navigate",
+                    NavigatePayload {
+                        view,
+                        node_id,
+                        action,
+                    },
+                );
+            }
+            return;
         }
-        Err(error) => warn!(%error, "recreate main webview failed"),
-    }
+
+        match create_main_window(&handle, build_target_url(&view, &node_id, &action)) {
+            Ok(window) => {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            Err(error) => warn!(%error, "recreate main webview failed"),
+        }
+    });
 }
 
 fn show_main_window(app: &AppHandle) {
     show_main_window_with_target(app, None, None, None);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TrayMenuSignature {
+    kvm_enabled: bool,
+    focused_node_id: String,
+    local_clip: ClipboardSyncMode,
+    show_switch_hud: bool,
+    close_to_lightweight: bool,
+    autostart_enabled: bool,
+    nodes: Vec<(String, String, PeerStatus, bool, Option<u8>)>,
+}
+
+struct TrayIcons {
+    status: Image<'static>,
+    devices: Image<'static>,
+    kvm: Image<'static>,
+    clipboard: Image<'static>,
+    panic: Image<'static>,
+    settings: Image<'static>,
+    folder: Image<'static>,
+    mini: Image<'static>,
+    window: Image<'static>,
+    update: Image<'static>,
+    quit: Image<'static>,
+}
+
+fn cached_tray_icons() -> &'static TrayIcons {
+    static ICONS: OnceLock<TrayIcons> = OnceLock::new();
+    ICONS.get_or_init(|| TrayIcons {
+        status: tauri::include_image!("icons/menu-status.png"),
+        devices: tauri::include_image!("icons/menu-devices.png"),
+        kvm: tauri::include_image!("icons/menu-kvm.png"),
+        clipboard: tauri::include_image!("icons/menu-clipboard.png"),
+        panic: tauri::include_image!("icons/menu-panic.png"),
+        settings: tauri::include_image!("icons/menu-settings.png"),
+        folder: tauri::include_image!("icons/menu-folder.png"),
+        mini: tauri::include_image!("icons/menu-mini.png"),
+        window: tauri::include_image!("icons/menu-window.png"),
+        update: tauri::include_image!("icons/menu-update.png"),
+        quit: tauri::include_image!("icons/menu-quit.png"),
+    })
+}
+
+fn compute_tray_signature(app: &AppHandle, state: &DesktopState) -> TrayMenuSignature {
+    let snapshot = state.runtime.state_snapshot();
+    let local_clip = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.is_local)
+        .map(|node| node.clipboard_mode)
+        .unwrap_or(ClipboardSyncMode::Bidirectional);
+    let nodes = snapshot
+        .nodes
+        .iter()
+        .map(|node| {
+            let slot = snapshot
+                .topology
+                .hotkey_slots
+                .iter()
+                .find(|(_, id)| *id == &node.node_id)
+                .map(|(s, _)| *s);
+            (
+                node.node_id.clone(),
+                node.name.clone(),
+                node.status,
+                node.is_local,
+                slot,
+            )
+        })
+        .collect();
+    TrayMenuSignature {
+        kvm_enabled: snapshot.kvm_enabled,
+        focused_node_id: snapshot.focused_node_id,
+        local_clip,
+        show_switch_hud: state.show_switch_hud.load(Ordering::Relaxed),
+        close_to_lightweight: state.close_to_lightweight.load(Ordering::Relaxed),
+        autostart_enabled: is_autostart_enabled(app),
+        nodes,
+    }
 }
 
 fn make_icon_item(
@@ -1545,7 +1677,7 @@ fn make_icon_item(
     id: &str,
     text: impl AsRef<str>,
     enabled: bool,
-    icon: Image<'_>,
+    icon: Image<'static>,
     accelerator: Option<&str>,
 ) -> tauri::Result<IconMenuItem<tauri::Wry>> {
     let item = IconMenuItem::with_id(app, id, text, enabled, None, accelerator)?;
@@ -1558,7 +1690,7 @@ fn make_icon_submenu(
     id: &str,
     text: impl AsRef<str>,
     items: &[&dyn IsMenuItem<tauri::Wry>],
-    icon: Image<'_>,
+    icon: Image<'static>,
 ) -> tauri::Result<Submenu<tauri::Wry>> {
     let submenu = Submenu::with_id_and_items(app, id, text, true, items)?;
     submenu.set_icon_templated(Some(icon))?;
@@ -1566,13 +1698,14 @@ fn make_icon_submenu(
 }
 
 fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let icons = cached_tray_icons();
     let Some(state) = app.try_state::<DesktopState>() else {
         let show = make_icon_item(
             app,
             "show",
             "完整控制面板",
             true,
-            tauri::include_image!("icons/menu-window.png"),
+            icons.window.clone(),
             Some("CmdOrCtrl+Comma"),
         )?;
         let quit = make_icon_item(
@@ -1580,7 +1713,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             "quit",
             "退出 MeshDesk",
             true,
-            tauri::include_image!("icons/menu-quit.png"),
+            icons.quit.clone(),
             Some("CmdOrCtrl+Q"),
         )?;
         return Menu::with_items(app, &[&show, &quit]);
@@ -1598,29 +1731,22 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .find(|node| node.node_id == snapshot.focused_node_id)
         .map(|node| node.name.as_str())
         .unwrap_or("未聚焦");
-    let mem = current_process_rss_mb().round() as u64;
     let status_text = if snapshot.kvm_enabled {
         format!(
-            "在线 {}/{} · {} · {} MB",
+            "在线 {}/{} · {}",
             online,
             snapshot.nodes.len(),
-            focused_name,
-            mem
+            focused_name
         )
     } else {
-        format!(
-            "KVM 已暂停 · {}/{} · {} MB",
-            online,
-            snapshot.nodes.len(),
-            mem
-        )
+        format!("KVM 已暂停 · {}/{}", online, snapshot.nodes.len())
     };
     let header = make_icon_item(
         app,
         "status-info",
         status_text,
         false,
-        tauri::include_image!("icons/menu-status.png"),
+        icons.status.clone(),
         None,
     )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
@@ -1635,11 +1761,14 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             .map(|(slot, _)| format!("  ⌥{slot}"))
             .unwrap_or_default();
         let meta = if node.is_local {
-            "本机".to_string()
-        } else if let Some(rtt) = node.rtt_ms {
-            format!("{:.1}ms", rtt)
+            "本机"
         } else {
-            "离线".to_string()
+            match node.status {
+                PeerStatus::Online => "在线",
+                PeerStatus::Offline => "离线",
+                PeerStatus::Pairing => "配对中",
+                PeerStatus::Isolated => "已隔离",
+            }
         };
         let label = format!("{} · {}{}", node.name, meta, slot);
         let checked = node.node_id == snapshot.focused_node_id;
@@ -1662,7 +1791,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "submenu-devices",
         format!("切换设备 ({}/{})", online, snapshot.nodes.len()),
         &node_refs,
-        tauri::include_image!("icons/menu-devices.png"),
+        icons.devices.clone(),
     )?;
 
     let kvm_label = if snapshot.kvm_enabled {
@@ -1675,7 +1804,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "toggle-kvm",
         kvm_label,
         true,
-        tauri::include_image!("icons/menu-kvm.png"),
+        icons.kvm.clone(),
         None,
     )?;
 
@@ -1719,7 +1848,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "submenu-clipboard",
         clip_summary,
         &[&clip_bi, &clip_send, &clip_paused],
-        tauri::include_image!("icons/menu-clipboard.png"),
+        icons.clipboard.clone(),
     )?;
 
     let panic = make_icon_item(
@@ -1727,7 +1856,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "panic",
         "紧急释放控制",
         true,
-        tauri::include_image!("icons/menu-panic.png"),
+        icons.panic.clone(),
         Some("Ctrl+Alt+Shift+Escape"),
     )?;
 
@@ -1761,14 +1890,14 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "submenu-prefs",
         "偏好设置",
         &[&toggle_hud, &toggle_autostart, &toggle_close_light],
-        tauri::include_image!("icons/menu-settings.png"),
+        icons.settings.clone(),
     )?;
     let open_receive_dir = make_icon_item(
         app,
         "open-receive-dir",
         "打开接收目录",
         true,
-        tauri::include_image!("icons/menu-folder.png"),
+        icons.folder.clone(),
         None,
     )?;
 
@@ -1778,7 +1907,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "toggle-mini",
         "轻量控制台",
         true,
-        tauri::include_image!("icons/menu-mini.png"),
+        icons.mini.clone(),
         Some("CmdOrCtrl+Shift+M"),
     )?;
     let show = make_icon_item(
@@ -1786,7 +1915,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "show",
         "完整控制面板",
         true,
-        tauri::include_image!("icons/menu-window.png"),
+        icons.window.clone(),
         Some("CmdOrCtrl+Comma"),
     )?;
     let check_update = make_icon_item(
@@ -1794,7 +1923,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "check-update",
         format!("检查更新 · v{}", env!("CARGO_PKG_VERSION")),
         true,
-        tauri::include_image!("icons/menu-update.png"),
+        icons.update.clone(),
         None,
     )?;
 
@@ -1804,7 +1933,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "quit",
         "退出 MeshDesk",
         true,
-        tauri::include_image!("icons/menu-quit.png"),
+        icons.quit.clone(),
         Some("CmdOrCtrl+Q"),
     )?;
 
@@ -1863,12 +1992,29 @@ fn refresh_tray_icon(app: &AppHandle) {
 }
 
 fn refresh_tray_menu(app: &AppHandle) {
-    if let Some(tray) = app.tray_by_id("meshdesk-tray") {
-        if let Ok(menu) = build_tray_menu(app) {
-            let _ = tray.set_menu(Some(menu));
-        }
-    }
     refresh_tray_icon(app);
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return;
+    };
+    let next_sig = compute_tray_signature(app, &state);
+    {
+        let mut prev = state
+            .last_tray_signature
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if prev.as_ref() == Some(&next_sig) {
+            return;
+        }
+        *prev = Some(next_sig);
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = handle.tray_by_id("meshdesk-tray") {
+            if let Ok(menu) = build_tray_menu(&handle) {
+                let _ = tray.set_menu(Some(menu));
+            }
+        }
+    });
 }
 
 fn handle_tray_menu(app: &AppHandle, id: &str) {
@@ -1984,14 +2130,13 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .tooltip("MeshDesk")
         .on_menu_event(|app, event| handle_tray_menu(app, event.id().as_ref()))
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 rect,
                 ..
-            } = event
-            {
+            } => {
                 let app = tray.app_handle();
                 if is_mini_visible(app) {
                     close_mini_window(app);
@@ -2011,6 +2156,13 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     open_mini_window(app, Some(rect));
                 }
             }
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                show_main_window(tray.app_handle());
+            }
+            _ => {}
         });
 
     #[cfg(target_os = "macos")]
@@ -2124,6 +2276,7 @@ pub fn run() {
                 show_switch_hud: AtomicBool::new(prefs.show_switch_hud),
                 hud_seq: AtomicU64::new(0),
                 last_tray_active: AtomicBool::new(snapshot.kvm_enabled),
+                last_tray_signature: Mutex::new(None),
                 last_hud_state: Mutex::new(Some((
                     snapshot.focused_node_id.clone(),
                     snapshot.kvm_enabled,
@@ -2135,6 +2288,10 @@ pub fn run() {
                 mini_pending_show: AtomicBool::new(false),
                 mini_anchor_pos: Mutex::new(None),
             });
+            #[cfg(target_os = "windows")]
+            {
+                platform::allow_non_elevated_single_instance_wakeup("io.meshdesk.app");
+            }
             spawn_runtime_forwarder(app.handle().clone(), runtime.subscribe());
             spawn_kvm_loop(app.handle().clone());
             spawn_env_watcher(app.handle().clone());

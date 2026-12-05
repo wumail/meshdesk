@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 const HISTORY_LIMIT: usize = 50;
 const MAX_IMAGE_HISTORY: usize = 4;
-const MAX_IMAGE_HISTORY_LIGHTWEIGHT: usize = 1;
+const MAX_IMAGE_HISTORY_LIGHTWEIGHT: usize = 0;
 const MAX_PNG_BASE64_BYTES: usize = 12 * 1024 * 1024;
 const SEEN_LIMIT: usize = 512;
 
@@ -554,7 +554,7 @@ mod tests {
             .iter()
             .filter(|i| matches!(i.content, ClipboardContent::ImagePng { .. }))
             .count();
-        assert_eq!(img_count, 1);
+        assert_eq!(img_count, 0);
         assert!(items.iter().any(|i| matches!(&i.content, ClipboardContent::Text { text } if text == "keep-me")));
         manager.shutdown();
     }

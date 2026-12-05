@@ -1,0 +1,13 @@
+[package]
+name = "meshdesk-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+meshdesk-proto = { workspace = true }
+meshdesk-core = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

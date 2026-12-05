@@ -1,0 +1,27 @@
+# Build & dependency artifacts
+/target/
+**/target/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/.npm-cache/
+*.tsbuildinfo
+
+# Tauri generated capability schemas
+src-tauri/gen/schemas/
+
+# npm lockfiles are required by CI (npm ci) and must stay tracked
+!frontend/package-lock.json
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/

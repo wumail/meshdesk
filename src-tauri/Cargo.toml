@@ -1,0 +1,30 @@
+[package]
+name = "meshdesk-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MeshDesk multi-node KVM desktop shell"
+default-run = "meshdesk-desktop"
+
+[lib]
+name = "meshdesk_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+meshdesk-proto = { workspace = true }
+meshdesk-core = { workspace = true }
+meshdesk-input = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]

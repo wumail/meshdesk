@@ -1,0 +1,191 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows desktop + agent
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify npm lockfile is present and tracked
+        shell: bash
+        run: |
+          test -f frontend/package-lock.json
+          ! git check-ignore -q frontend/package-lock.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Build frontend assets
+        run: npm --prefix frontend run build
+
+      - name: Rust tests
+        run: cargo test --workspace
+
+      - name: Install Tauri CLI
+        run: npm install --global @tauri-apps/cli@^2
+
+      - name: Build Tauri Windows bundle
+        run: tauri build --bundles msi,nsis
+
+      - name: Build headless agent
+        run: cargo build --release -p meshdesk-agent
+
+      - name: Stage Windows artifacts
+        shell: pwsh
+        run: |
+          $release = "target/release"
+          $desktop = Get-ChildItem "$release/*.exe" |
+            Where-Object { $_.Name -like "meshdesk*" -and $_.Name -notlike "*agent*" } |
+            Select-Object -First 1
+          if (-not $desktop) { throw "MeshDesk desktop executable was not produced" }
+          Copy-Item $desktop.FullName "$release/MeshDesk.exe" -Force
+          Copy-Item "$release/meshdesk-agent.exe" "$release/meshdesk-agent-windows.exe" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshdesk-windows
+          if-no-files-found: error
+          path: |
+            target/release/bundle/msi/*.msi
+            target/release/bundle/nsis/*-setup.exe
+            target/release/MeshDesk.exe
+            target/release/meshdesk-agent-windows.exe
+
+  build-macos:
+    name: macOS desktop + agent
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify npm lockfile is present and tracked
+        shell: bash
+        run: |
+          test -f frontend/package-lock.json
+          ! git check-ignore -q frontend/package-lock.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Build frontend assets
+        run: npm --prefix frontend run build
+
+      - name: Rust tests
+        run: cargo test --workspace
+
+      - name: Install Tauri CLI
+        run: npm install --global @tauri-apps/cli@^2
+
+      - name: Build Tauri macOS bundle
+        run: tauri build --bundles app,dmg
+
+      - name: Build headless agent
+        run: cargo build --release -p meshdesk-agent
+
+      - name: Stage macOS artifacts
+        run: |
+          cp target/release/meshdesk-agent target/release/meshdesk-agent-macos
+          ditto -c -k --sequesterRsrc --keepParent \
+            target/release/bundle/macos/MeshDesk.app \
+            target/release/bundle/dmg/MeshDesk-macos.zip
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshdesk-macos
+          if-no-files-found: error
+          path: |
+            target/release/bundle/dmg/*.dmg
+            target/release/bundle/dmg/MeshDesk-macos.zip
+            target/release/bundle/macos/MeshDesk.app
+            target/release/meshdesk-agent-macos
+
+  build-linux-agent:
+    name: Linux headless agent
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Rust tests
+        run: cargo test -p meshdesk-proto -p meshdesk-core -p meshdesk-input -p meshdesk-agent
+
+      - name: Build headless agent
+        run: cargo build --release -p meshdesk-agent
+
+      - name: Stage Linux agent
+        run: cp target/release/meshdesk-agent target/release/meshdesk-agent-linux
+
+      - name: Upload Linux agent
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshdesk-linux-agent
+          if-no-files-found: error
+          path: target/release/meshdesk-agent-linux
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-linux-agent]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Flatten release assets
+        shell: bash
+        run: |
+          mkdir -p dist
+          find release-assets -type f \
+            \( -name '*.msi' -o -name '*-setup.exe' -o -name 'MeshDesk.exe' \
+            -o -name '*.dmg' -o -name '*.zip' -o -name 'meshdesk-agent-*' \) \
+            -exec cp {} dist/ \;
+          ls -lh dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

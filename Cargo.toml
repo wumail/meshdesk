@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/meshdesk-proto",
+    "crates/meshdesk-core",
+    "crates/meshdesk-input",
+    "crates/meshdesk-agent",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["MeshDesk Contributors"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+meshdesk-proto = { path = "crates/meshdesk-proto" }
+meshdesk-core = { path = "crates/meshdesk-core" }
+meshdesk-input = { path = "crates/meshdesk-input" }

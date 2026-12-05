@@ -38,26 +38,26 @@ export function ChordEditor({
   };
 
   return (
-    <div className={cn("rounded-xl border border-white/[0.08] bg-black/20 p-2.5", compact && "p-2")}>
-      <div className="flex flex-wrap items-center gap-1.5">
+    <div className={cn("surface-flat p-2", compact && "p-1.5")}>
+      <div className="flex flex-wrap items-center gap-1">
         {MODIFIER_ROLES.map((role) => (
           <button
             key={role}
             type="button"
             onClick={() => toggleMod(role)}
             className={cn(
-              "h-[24px] rounded-md border px-2 font-mono text-[10px] transition",
+              "h-[22px] rounded-[4px] border px-1.5 font-mono text-[11px] transition",
               value.mods[role]
-                ? "border-teal-300/40 bg-teal-400/15 text-teal-100"
-                : "border-white/10 bg-white/[0.025] text-slate-500 hover:text-slate-300",
+                ? "border-blue-400/45 bg-blue-500/15 text-blue-100"
+                : "border-white/10 bg-white/[0.02] text-slate-500 hover:text-slate-300",
             )}
           >
             {MODIFIER_ROLE_LABEL[role]}
           </button>
         ))}
-        <span className="mx-0.5 text-[10px] text-slate-600">+</span>
+        <span className="mx-0.5 text-[11px] text-slate-600">+</span>
         <select
-          className="field field-mono h-[28px] w-[112px] py-0 text-[11px]"
+          className="native-select h-[24px] w-[100px] py-0 text-[11px]"
           value={value.key}
           onChange={(event) => onChange({ ...value, key: event.target.value as LogicalKey })}
         >
@@ -74,14 +74,14 @@ export function ChordEditor({
         <button
           type="button"
           className={cn(
-            "ml-auto inline-flex h-[26px] items-center gap-1.5 rounded-md border px-2 text-[10px] transition",
+            "ml-auto inline-flex h-[22px] items-center gap-1 rounded-[4px] border px-1.5 text-[11px] transition",
             capturing
-              ? "border-rose-300/45 bg-rose-400/15 text-rose-100"
+              ? "border-red-400/45 bg-red-500/15 text-red-200"
               : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200",
           )}
           onClick={() => setCapturing((prev) => !prev)}
         >
-          {capturing ? <Radio size={11} className="animate-pulse" /> : <RotateCcw size={11} />}
+          {capturing ? <Radio size={10} className="animate-pulse" /> : <RotateCcw size={10} />}
           {capturing ? "按下组合键…" : "录制"}
         </button>
       </div>

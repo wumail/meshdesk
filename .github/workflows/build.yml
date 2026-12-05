@@ -47,6 +47,7 @@ jobs:
         run: npm install --global @tauri-apps/cli@^2
 
       - name: Build Tauri Windows bundle
+        shell: bash
         run: tauri build --bundles msi,nsis
 
       - name: Build headless agent

@@ -1,17 +1,22 @@
-import { useEffect, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentType } from "react";
 import { Loader2, Network, ShieldAlert } from "lucide-react";
-import { NavRail, type PageKey } from "./components/NavRail";
+import { CommandPalette } from "./components/CommandPalette";
+import { DeviceSidebar } from "./components/DeviceSidebar";
+import { PairingModal } from "./components/PairingModal";
 import { StatusBar } from "./components/StatusBar";
+import { TopToolbar } from "./components/TopToolbar";
 import { ToastStack } from "./components/ui";
 import { api } from "./lib/ipc";
+import { VIEWS, type DesktopPageProps, type TerminalRequest, type ViewKey } from "./lib/views";
 import { MeshProvider, useMesh } from "./store/MeshProvider";
 import { TopologyCanvasPage } from "./pages/TopologyCanvasPage";
 import { KeymapStudioPage } from "./pages/KeymapStudioPage";
 import { ClipboardTransferPage } from "./pages/ClipboardTransferPage";
 import { TerminalTasksPage } from "./pages/TerminalTasksPage";
 import { AuditFleetPage } from "./pages/AuditFleetPage";
+import type { DiscoveredPeer } from "./types/mesh";
 
-const PAGES: Record<PageKey, ComponentType> = {
+const PAGES: Record<ViewKey, ComponentType<DesktopPageProps>> = {
   topology: TopologyCanvasPage,
   keymap: KeymapStudioPage,
   clipboard: ClipboardTransferPage,
@@ -19,65 +24,77 @@ const PAGES: Record<PageKey, ComponentType> = {
   audit: AuditFleetPage,
 };
 
-const PAGE_TITLES: Record<PageKey, string> = {
-  topology: "多机拓扑与键鼠画布",
-  keymap: "键位映射工作室",
-  clipboard: "多机剪贴板 & 文件直传",
-  terminal: "远程终端 & 自定义任务",
-  audit: "全局审计 & 设备监控",
-};
-
-function readPageFromHash(): PageKey {
-  const raw = window.location.hash.replace(/^#\/?/, "");
-  return raw in PAGES ? (raw as PageKey) : "topology";
-}
-
 function AppContent() {
-  const { snapshot, loading, error, refresh, execute, toast } = useMesh();
-  const [page, setPage] = useState<PageKey>(() => readPageFromHash());
+  const { snapshot, loading, error, refresh, execute, toast, selectedNodeId, setSelectedNodeId } = useMesh();
+  const [view, setView] = useState<ViewKey>("topology");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [pairingOpen, setPairingOpen] = useState(false);
+  const [pairingPeer, setPairingPeer] = useState<DiscoveredPeer | null>(null);
+  const [terminalRequest, setTerminalRequest] = useState<TerminalRequest | null>(null);
+  const requestSeq = useRef(0);
 
-  useEffect(() => {
-    const onHashChange = () => setPage(readPageFromHash());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
+  const goView = useCallback((next: ViewKey) => setView(next), []);
+
+  const openTerminal = useCallback(
+    (nodeId: string) => {
+      setSelectedNodeId(nodeId);
+      requestSeq.current += 1;
+      setTerminalRequest({ nodeId, nonce: requestSeq.current });
+      setView("terminal");
+    },
+    [setSelectedNodeId],
+  );
+
+  const openPairing = useCallback((peer?: DiscoveredPeer) => {
+    setPairingPeer(peer ?? null);
+    setPairingOpen(true);
   }, []);
 
   useEffect(() => {
-    document.title = `MeshDesk · ${PAGE_TITLES[page]}`;
-  }, [page]);
+    const current = VIEWS.find((item) => item.key === view);
+    document.title = current ? `MeshDesk · ${current.hint}` : "MeshDesk";
+  }, [view]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const modifier = event.metaKey || event.ctrlKey;
       if (event.ctrlKey && event.altKey && event.shiftKey && event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         void execute(() => api.triggerPanicRelease(), {
-          success: "Panic escape 已触发：释放全部按键并停止 KVM",
+          success: "Panic 已触发：已释放全部按键并停止 KVM",
         });
+        return;
+      }
+      if (modifier && !event.altKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (modifier && !event.altKey && !event.shiftKey && /^[1-5]$/.test(event.key)) {
+        const next = VIEWS[Number(event.key) - 1];
+        if (next) {
+          event.preventDefault();
+          setView(next.key);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [execute]);
 
-  const navigate = (next: PageKey) => {
-    setPage(next);
-    if (window.location.hash !== `#${next}`) window.location.hash = next;
-  };
-
   if (!snapshot && loading) {
     return (
-      <div className="app-shell flex h-screen w-screen items-center justify-center">
-        <div className="flex flex-col items-center">
-          <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl border border-teal-300/25 bg-gradient-to-br from-teal-400/20 to-indigo-400/10 shadow-[0_0_50px_-12px_rgba(94,234,212,0.7)]">
-            <Network size={24} className="text-teal-200" />
-            <span className="absolute -bottom-1 -right-1 h-3 w-3 rounded-full border-2 border-[#090d16] bg-teal-300" />
-          </div>
-          <p className="mt-4 text-[13px] font-medium tracking-[0.18em] text-slate-200">MESHDESK</p>
-          <div className="mt-2 flex items-center gap-2 font-mono text-[9px] uppercase tracking-[0.16em] text-slate-500">
-            <Loader2 size={11} className="spin text-teal-300" />
+      <div className="window-shell flex h-screen w-screen flex-col items-center justify-center">
+        <div className="flex h-9 w-9 items-center justify-center rounded-md border border-hairline bg-elevated">
+          <Network size={17} className="text-blue-400" />
+        </div>
+        <p className="mt-3 text-[12px] font-semibold tracking-wide text-slate-300">MeshDesk</p>
+        <div className="mt-1.5 flex items-center gap-1.5">
+          <Loader2 size={10} className="spin text-slate-500" />
+          <span className="mono text-[11px] uppercase tracking-[0.08em] text-slate-600">
             connecting to mesh control plane
-          </div>
+          </span>
         </div>
       </div>
     );
@@ -85,41 +102,52 @@ function AppContent() {
 
   if (!snapshot) {
     return (
-      <div className="app-shell flex h-screen w-screen items-center justify-center p-6">
-        <div className="glass-strong max-w-md rounded-2xl p-6 text-center">
-          <ShieldAlert size={24} className="mx-auto text-rose-300" />
-          <h1 className="mt-3 text-[15px] font-semibold text-slate-100">无法连接 MeshDesk 控制平面</h1>
-          <p className="mt-2 break-words font-mono text-[10px] leading-relaxed text-slate-500">{error}</p>
-          <button
-            type="button"
-            className="btn btn-primary mt-4"
-            onClick={() => {
-              void refresh();
-              toast("正在重新连接…", "info");
-            }}
-          >
-            重试连接
-          </button>
-        </div>
+      <div className="window-shell flex h-screen w-screen flex-col items-center justify-center">
+        <ShieldAlert size={20} className="text-red-400" />
+        <p className="mt-2 text-[12px] font-medium text-slate-200">无法连接 MeshDesk 控制平面</p>
+        <p className="mono mt-1 max-w-md break-words text-center text-[11px] leading-relaxed text-slate-600">
+          {error}
+        </p>
+        <button
+          type="button"
+          className="native-btn native-btn-primary mt-3"
+          onClick={() => {
+            void refresh();
+            toast("正在重新连接…", "info");
+          }}
+        >
+          重试连接
+        </button>
       </div>
     );
   }
 
-  const Page = PAGES[page];
+  const Page = PAGES[view];
 
   return (
-    <div className="app-shell relative flex h-screen w-screen overflow-hidden">
-      <div className="noise-overlay" />
-      <NavRail active={page} onChange={navigate} />
-      <div className="relative z-10 flex min-w-0 flex-1 flex-col">
-        <StatusBar />
-        <main className="min-h-0 flex-1 overflow-y-auto scroll-thin px-3 py-4 lg:px-5 lg:py-5">
-          <div className="mx-auto w-full max-w-[1680px]">
-            <Page />
-          </div>
+    <div className="flex h-screen w-screen flex-col overflow-hidden window-shell">
+      <TopToolbar
+        view={view}
+        onChangeView={goView}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenPairing={() => openPairing()}
+      />
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <DeviceSidebar onOpenPairing={openPairing} onOpenTerminal={openTerminal} />
+        <main className="min-w-0 flex-1 overflow-hidden bg-window">
+          <Page onOpenTerminal={openTerminal} terminalRequest={terminalRequest} />
         </main>
       </div>
+      <StatusBar />
       <ToastStack />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onSelectView={goView}
+        onOpenTerminal={openTerminal}
+        onOpenPairing={() => openPairing()}
+      />
+      <PairingModal open={pairingOpen} onClose={() => setPairingOpen(false)} initialPeer={pairingPeer} />
     </div>
   );
 }

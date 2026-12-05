@@ -43,6 +43,8 @@ interface MeshContextValue {
   toasts: Toast[];
   toast: (message: string, kind?: ToastKind) => void;
   dismissToast: (id: string) => void;
+  selectedNodeId: string | null;
+  setSelectedNodeId: (nodeId: string | null) => void;
   refresh: () => Promise<void>;
   refreshKeymap: () => Promise<void>;
   execute: <T>(operation: () => Promise<T>, options?: ExecuteOptions) => Promise<T | undefined>;
@@ -56,6 +58,7 @@ export function MeshProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const timers = useRef<number[]>([]);
 
   const dismissToast = useCallback((id: string) => {
@@ -89,6 +92,15 @@ export function MeshProvider({ children }: { children: ReactNode }) {
       toast(`读取键位映射失败：${String(err)}`, "error");
     }
   }, [toast]);
+
+  const nodeIdsKey = snapshot?.nodes.map((node) => node.node_id).join("|") ?? "";
+
+  useEffect(() => {
+    if (!snapshot) return;
+    setSelectedNodeId((prev) =>
+      prev && snapshot.nodes.some((node) => node.node_id === prev) ? prev : snapshot.local_node_id,
+    );
+  }, [nodeIdsKey, snapshot?.local_node_id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -251,6 +263,8 @@ export function MeshProvider({ children }: { children: ReactNode }) {
       toasts,
       toast,
       dismissToast,
+      selectedNodeId,
+      setSelectedNodeId,
       refresh,
       refreshKeymap,
       execute,
@@ -263,6 +277,8 @@ export function MeshProvider({ children }: { children: ReactNode }) {
       toasts,
       toast,
       dismissToast,
+      selectedNodeId,
+      setSelectedNodeId,
       refresh,
       refreshKeymap,
       execute,

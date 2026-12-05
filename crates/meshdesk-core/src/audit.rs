@@ -182,19 +182,19 @@ pub async fn detect_platform_state() -> PlatformAuditState {
                 .await
                 .map(|output| output.success),
         };
-        let sessions = run_command("ss", &["-Htn", "state", "established", "( sport = :22 )"])
-            .await
-            .map(|output| count_lines(&output.stdout) as u32)
-            .or_else(|| {
-                run_command("who", &[]).await.map(|output| {
+        let sessions = match run_command("ss", &["-Htn", "state", "established", "( sport = :22 )"]).await {
+            Some(output) => count_lines(&output.stdout) as u32,
+            None => run_command("who", &[])
+                .await
+                .map(|output| {
                     output
                         .stdout
                         .lines()
                         .filter(|line| line.contains("ssh"))
                         .count() as u32
                 })
-            })
-            .unwrap_or(0);
+                .unwrap_or(0),
+        };
         PlatformAuditState {
             sshd_running,
             active_ssh_sessions: sessions,

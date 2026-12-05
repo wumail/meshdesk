@@ -142,6 +142,7 @@ struct RuntimeInner {
     local_scroll_invert: AtomicBool,
     local_clipboard_mode: Mutex<ClipboardSyncMode>,
     local_ssh: AtomicBool,
+    lightweight_mode: AtomicBool,
     pending_acks: Mutex<HashMap<String, mpsc::UnboundedSender<MeshWireMessage>>>,
     pending_tasks: Mutex<HashMap<String, oneshot::Sender<TaskReply>>>,
     seq: AtomicU64,
@@ -291,6 +292,7 @@ impl MeshRuntime {
             local_scroll_invert: AtomicBool::new(false),
             local_clipboard_mode: Mutex::new(ClipboardSyncMode::Bidirectional),
             local_ssh: AtomicBool::new(false),
+            lightweight_mode: AtomicBool::new(false),
             pending_acks: Mutex::new(HashMap::new()),
             pending_tasks: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
@@ -546,6 +548,17 @@ impl MeshRuntime {
 
     pub fn set_node_isolation(&self, node_id: &str, isolated: bool) -> Result<()> {
         self.inner.set_isolated_node(node_id, isolated)
+    }
+
+    pub fn set_lightweight_mode(&self, enabled: bool) {
+        self.inner.lightweight_mode.store(enabled, Ordering::Relaxed);
+        if enabled {
+            self.inner.clipboard.trim_for_lightweight();
+        }
+    }
+
+    pub fn is_lightweight_mode(&self) -> bool {
+        self.inner.lightweight_mode.load(Ordering::Relaxed)
     }
 
     pub fn update_topology(&self, topology: TopologyConfig) -> Result<TopologyConfig> {
@@ -2193,15 +2206,23 @@ fn spawn_telemetry_loop(inner: Arc<RuntimeInner>) {
                     if changed.is_err() || *shutdown.borrow() { break; }
                 }
                 _ = interval.tick() => {
+                    let lightweight = inner_for_task.lightweight_mode.load(Ordering::Relaxed);
+                    // In lightweight background mode, sample telemetry every 30s without GPU subshells.
+                    if lightweight && tick % 15 != 0 {
+                        tick = tick.wrapping_add(1);
+                        continue;
+                    }
                     if tick % 5 == 0 {
                         platform = audit::detect_platform_state().await;
                     }
                     tick = tick.wrapping_add(1);
-                    let telemetry = collector.collect(&inner_for_task.node_id, platform);
-                    inner_for_task.local_ssh.store(
-                        platform.sshd_running.unwrap_or(false),
-                        Ordering::Relaxed,
+                    let telemetry = collector.collect_with_options(
+                        &inner_for_task.node_id,
+                        platform,
+                        !lightweight,
                     );
+                    let ssh_now = platform.sshd_running.unwrap_or(false);
+                    let ssh_prev = inner_for_task.local_ssh.swap(ssh_now, Ordering::Relaxed);
                     inner_for_task
                         .telemetry
                         .lock()
@@ -2209,7 +2230,9 @@ fn spawn_telemetry_loop(inner: Arc<RuntimeInner>) {
                         .insert(inner_for_task.node_id.clone(), telemetry.clone());
                     inner_for_task.emit(MeshRuntimeEvent::Telemetry(telemetry.clone()));
                     inner_for_task.broadcast(MeshWireMessage::Telemetry { telemetry });
-                    inner_for_task.emit_state();
+                    if ssh_now != ssh_prev {
+                        inner_for_task.emit_state();
+                    }
                 }
             }
         }
@@ -2222,12 +2245,19 @@ fn spawn_heartbeat_loop(inner: Arc<RuntimeInner>) {
     let inner_for_task = inner.clone();
     let handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(StdDuration::from_secs(2));
+        let mut tick: u64 = 0;
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() { break; }
                 }
                 _ = interval.tick() => {
+                    let lightweight = inner_for_task.lightweight_mode.load(Ordering::Relaxed);
+                    let run_now = !lightweight || tick % 3 == 0;
+                    tick = tick.wrapping_add(1);
+                    if !run_now {
+                        continue;
+                    }
                     let peers: Vec<NodeId> = {
                         let peers = inner_for_task
                             .peers

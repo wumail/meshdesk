@@ -8,6 +8,7 @@ import {
   Clipboard,
   CornerDownLeft,
   Crosshair,
+  Feather,
   Keyboard,
   Network,
   Plus,
@@ -49,6 +50,7 @@ export function CommandPalette({
   onOpenTerminal,
   onOpenPairing,
   onOpenUpdates,
+  onEnterLightweight,
 }: {
   open: boolean;
   onClose: () => void;
@@ -56,6 +58,7 @@ export function CommandPalette({
   onOpenTerminal: (nodeId: string) => void;
   onOpenPairing: () => void;
   onOpenUpdates: () => void;
+  onEnterLightweight: () => void;
 }) {
   const { snapshot, execute, setSelectedNodeId } = useMesh();
   const [query, setQuery] = useState("");
@@ -173,10 +176,29 @@ export function CommandPalette({
         icon: <ArrowDownToLine size={14} className="text-emerald-400" />,
         run: onOpenUpdates,
       },
+      {
+        id: "lightweight",
+        section: "系统操作",
+        label: "进入后台轻量模式",
+        detail: "释放界面 WebView 内存，保留托盘与后端运行",
+        keywords: "lightweight background tray memory ram 轻量 后台 低内存 托盘",
+        icon: <Feather size={14} className="text-emerald-400" />,
+        run: onEnterLightweight,
+      },
     );
 
     return list;
-  }, [snapshot, execute, mac, onOpenPairing, onOpenTerminal, onOpenUpdates, onSelectView, setSelectedNodeId]);
+  }, [
+    snapshot,
+    execute,
+    mac,
+    onEnterLightweight,
+    onOpenPairing,
+    onOpenTerminal,
+    onOpenUpdates,
+    onSelectView,
+    setSelectedNodeId,
+  ]);
 
   const needle = query.trim().toLowerCase();
   const filtered = useMemo(

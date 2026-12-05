@@ -21,6 +21,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 const HISTORY_LIMIT: usize = 50;
+const MAX_IMAGE_HISTORY: usize = 6;
+const MAX_PNG_BASE64_BYTES: usize = 12 * 1024 * 1024;
 const SEEN_LIMIT: usize = 512;
 
 /// SHA-256 of arbitrary bytes as lowercase hex.
@@ -66,8 +68,14 @@ struct ClipInner {
 
 impl ClipInner {
     fn push_item(&mut self, item: ClipboardItem) {
+        if let ClipboardContent::ImagePng { ref png_base64, .. } = item.content {
+            if png_base64.len() > MAX_PNG_BASE64_BYTES {
+                return;
+            }
+        }
         self.seen.insert(item.id.clone());
         self.history.push_back(item);
+        self.enforce_image_cap(MAX_IMAGE_HISTORY);
         while self.history.len() > HISTORY_LIMIT {
             if let Some(removed) = self.history.pop_front() {
                 self.seen.remove(&removed.id);
@@ -77,6 +85,28 @@ impl ClipInner {
             let keep: HashSet<String> = self.history.iter().map(|item| item.id.clone()).collect();
             self.seen = keep;
         }
+    }
+
+    fn enforce_image_cap(&mut self, max_images: usize) {
+        let mut image_count = self
+            .history
+            .iter()
+            .filter(|item| matches!(item.content, ClipboardContent::ImagePng { .. }))
+            .count();
+        if image_count <= max_images {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(self.history.len());
+        while let Some(item) = self.history.pop_front() {
+            if image_count > max_images && matches!(item.content, ClipboardContent::ImagePng { .. })
+            {
+                image_count -= 1;
+                self.seen.remove(&item.id);
+                continue;
+            }
+            retained.push_back(item);
+        }
+        self.history = retained;
     }
 }
 
@@ -230,6 +260,13 @@ impl ClipboardManager {
         self.lock().lamport
     }
 
+    /// Release heavyweight cached PNG buffers while keeping recent text history intact.
+    pub fn trim_for_lightweight(&self) {
+        let mut inner = self.lock();
+        inner.enforce_image_cap(2);
+        inner.history.shrink_to_fit();
+    }
+
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(tx) = &self.command_tx {
@@ -296,6 +333,7 @@ fn poll_system_clipboard(
 ) {
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut warned = false;
+    let mut last_raw_image_hash: Option<String> = None;
     while !stop.load(Ordering::Relaxed) {
         // Drain commands first so remote applies suppress the very next poll.
         loop {
@@ -319,7 +357,7 @@ fn poll_system_clipboard(
                 Ok(mut new_clipboard) => {
                     // Baseline the current clipboard so startup does not
                     // broadcast whatever was copied before MeshDesk started.
-                    if let Some(hash) = current_clipboard_hash(&mut new_clipboard) {
+                    if let Some(hash) = current_clipboard_hash(&mut new_clipboard, &mut last_raw_image_hash) {
                         inner.lock().unwrap_or_else(|p| p.into_inner()).last_hash = Some(hash);
                     }
                     clipboard = Some(new_clipboard);
@@ -347,7 +385,7 @@ fn poll_system_clipboard(
         }
 
         if let Some(clipboard) = clipboard.as_mut() {
-            let polled = read_clipboard_content(clipboard);
+            let polled = read_clipboard_content(clipboard, &mut last_raw_image_hash);
             if let Some((content, hash)) = polled {
                 let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.suppress > 0 {
@@ -387,20 +425,38 @@ fn poll_system_clipboard(
     }
 }
 
-fn current_clipboard_hash(clipboard: &mut arboard::Clipboard) -> Option<String> {
-    read_clipboard_content(clipboard).map(|(_, hash)| hash)
+fn current_clipboard_hash(
+    clipboard: &mut arboard::Clipboard,
+    last_raw_image_hash: &mut Option<String>,
+) -> Option<String> {
+    read_clipboard_content(clipboard, last_raw_image_hash).map(|(_, hash)| hash)
+}
+
+fn raw_image_digest(width: usize, height: usize, bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((width as u64).to_le_bytes());
+    hasher.update((height as u64).to_le_bytes());
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
 }
 
 fn read_clipboard_content(
     clipboard: &mut arboard::Clipboard,
+    last_raw_image_hash: &mut Option<String>,
 ) -> Option<(ClipboardContent, String)> {
     match clipboard.get_text() {
         Ok(text) if !text.is_empty() => {
+            *last_raw_image_hash = None;
             let hash = sha256_hex(text.as_bytes());
             Some((ClipboardContent::Text { text }, hash))
         }
         _ => match clipboard.get_image() {
             Ok(image) if image.width > 0 && image.height > 0 => {
+                let raw_hash = raw_image_digest(image.width, image.height, &image.bytes);
+                if last_raw_image_hash.as_deref() == Some(raw_hash.as_str()) {
+                    return None;
+                }
+                *last_raw_image_hash = Some(raw_hash);
                 match encode_rgba_png(image.width, image.height, &image.bytes) {
                     Ok((width, height, png_base64)) => {
                         let hash = content_sha256(&ClipboardContent::ImagePng {
@@ -461,6 +517,25 @@ mod tests {
         assert!(manager.apply_remote(remote));
         assert_eq!(manager.lamport(), 10);
         assert_eq!(manager.history().len(), 2);
+        manager.shutdown();
+    }
+
+    #[tokio::test]
+    async fn image_history_cap_and_lightweight_trim() {
+        let (manager, _rx) = ClipboardManager::new("node-a".into(), "A".into(), false);
+        for idx in 0..8 {
+            manager.push_local_image(1, 1, format!("img-{idx}"));
+        }
+        assert_eq!(manager.history().len(), MAX_IMAGE_HISTORY);
+        manager.push_local_text("keep-me".into());
+        manager.trim_for_lightweight();
+        let items = manager.history();
+        let img_count = items
+            .iter()
+            .filter(|i| matches!(i.content, ClipboardContent::ImagePng { .. }))
+            .count();
+        assert_eq!(img_count, 2);
+        assert!(items.iter().any(|i| matches!(&i.content, ClipboardContent::Text { text } if text == "keep-me")));
         manager.shutdown();
     }
 }

@@ -5,21 +5,24 @@
 //! `IPC_CONTRACT.md`. Command argument names are explicitly camel-cased so the
 //! Rust and `frontend/src/lib/ipc.ts` surfaces cannot drift.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use meshdesk_core::telemetry::current_process_rss_mb;
 use meshdesk_core::{MeshRuntime, MeshRuntimeEvent, MeshStartOptions};
 use meshdesk_input::{platform, KvmController, RemapEngine};
 use meshdesk_proto::{
     AuditEvent, AuditSource, ClipboardItem, ClipboardSyncMode, CustomTaskSpec, CustomTaskStatus,
     FileTransferRecord, InputEvent, KeyChord, KeyRemapTestResult, MeshStateSnapshot,
-    NodeId, NodeInfo, OsKind, PairingSessionInfo, PtySessionInfo, RemapMatrixConfig, TopologyConfig,
+    NodeId, NodeInfo, OsKind, PairingSessionInfo, PeerStatus, PtySessionInfo, RemapMatrixConfig,
+    TopologyConfig,
 };
 use serde::Serialize;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, State,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, info, warn};
@@ -28,6 +31,17 @@ use tracing::{debug, error, info, warn};
 pub struct DesktopState {
     runtime: Arc<MeshRuntime>,
     controller: Mutex<Option<KvmController>>,
+    quitting: AtomicBool,
+    close_to_lightweight: AtomicBool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeStats {
+    process_rss_mb: f64,
+    lightweight_mode: bool,
+    close_to_lightweight: bool,
+    connected_peers: usize,
 }
 
 impl DesktopState {
@@ -333,6 +347,39 @@ async fn toggle_node_sshd(
         .map_err(err)
 }
 
+#[tauri::command(rename_all = "camelCase")]
+fn enter_lightweight_mode(app: AppHandle) -> Result<(), String> {
+    enter_lightweight_mode_internal(&app);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn get_runtime_stats(state: State<'_, DesktopState>) -> Result<RuntimeStats, String> {
+    let snapshot = state.runtime.state_snapshot();
+    let connected_peers = snapshot
+        .nodes
+        .iter()
+        .filter(|node| !node.is_local && node.status == PeerStatus::Online)
+        .count();
+    Ok(RuntimeStats {
+        process_rss_mb: current_process_rss_mb(),
+        lightweight_mode: state.runtime.is_lightweight_mode(),
+        close_to_lightweight: state.close_to_lightweight.load(Ordering::Relaxed),
+        connected_peers,
+    })
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn set_close_to_lightweight(
+    state: State<'_, DesktopState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state
+        .close_to_lightweight
+        .store(enabled, Ordering::Relaxed);
+    Ok(enabled)
+}
+
 // ---------------------------------------------------------------------------
 // Runtime <-> controller wiring helpers
 // ---------------------------------------------------------------------------
@@ -436,9 +483,7 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
                     controller.set_topology(snapshot.topology.clone());
                 });
             }
-            if let Err(error) = app.emit("mesh:state", snapshot) {
-                warn!(%error, "emit mesh:state failed");
-            }
+            emit_or_warn(app, "mesh:state", snapshot);
         }
         MeshRuntimeEvent::Telemetry(telemetry) => {
             emit_or_warn(app, "mesh:telemetry", telemetry);
@@ -497,6 +542,9 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
 }
 
 fn emit_or_warn<T: Serialize + Clone>(app: &AppHandle, name: &str, payload: T) {
+    if app.get_webview_window("main").is_none() {
+        return;
+    }
     if let Err(error) = app.emit(name, payload) {
         warn!(%error, event = name, "emit runtime event failed");
     }
@@ -518,30 +566,28 @@ fn spawn_runtime_forwarder(app: AppHandle, mut receiver: tokio::sync::broadcast:
 
 fn spawn_kvm_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(8));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
-
             let Some(state) = app.try_state::<DesktopState>() else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
             let runtime = state.runtime.clone();
             let local_node_id = runtime.local_node_id();
-            let (events, old_focus, new_focus) = {
+            let (events, old_focus, new_focus, kvm_active) = {
                 let mut guard = state
                     .controller
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
                 match guard.as_mut() {
                     Some(controller) => {
+                        let kvm_active = controller.kvm_enabled();
                         let old_focus = controller.router().focused_node_id().to_string();
                         let mut events = controller.take_outbound();
                         events.extend(controller.poll());
                         let new_focus = controller.router().focused_node_id().to_string();
-                        (events, old_focus, new_focus)
+                        (events, old_focus, new_focus, kvm_active)
                     }
-                    None => (Vec::new(), String::new(), String::new()),
+                    None => (Vec::new(), String::new(), String::new(), false),
                 }
             };
             // Drop the borrow of `state` before awaiting network sends.
@@ -586,25 +632,72 @@ fn spawn_kvm_loop(app: AppHandle) {
                 }
                 runtime.trigger_panic_release();
             }
+
+            let delay = if kvm_active {
+                Duration::from_millis(8)
+            } else {
+                Duration::from_millis(100)
+            };
+            tokio::time::sleep(delay).await;
         }
     });
 }
 
 // ---------------------------------------------------------------------------
-// System tray
+// System tray & lightweight background mode
 // ---------------------------------------------------------------------------
 
+fn enter_lightweight_mode_internal(app: &AppHandle) {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.runtime.set_lightweight_mode(true);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.destroy();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+    if let Some(tray) = app.tray_by_id("meshdesk-tray") {
+        let _ = tray.set_tooltip(Some("MeshDesk · 后台轻量模式 (低内存运行中)"));
+    }
+    info!("entered lightweight background mode (WebView released)");
+}
+
 fn show_main_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.runtime.set_lightweight_mode(false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    }
+    if let Some(tray) = app.tray_by_id("meshdesk-tray") {
+        let _ = tray.set_tooltip(Some("MeshDesk"));
+    }
+
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        return;
+    }
+
+    if let Some(win_cfg) = app.config().app.windows.first() {
+        match WebviewWindowBuilder::from_config(app, win_cfg).and_then(|builder| builder.build()) {
+            Ok(window) => {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            Err(error) => warn!(%error, "recreate main webview failed"),
+        }
     }
 }
 
 fn handle_tray_menu(app: &AppHandle, id: &str) {
     match id {
         "show" => show_main_window(app),
+        "lightweight" => enter_lightweight_mode_internal(app),
         "toggle-kvm" => {
             if let Some(state) = app.try_state::<DesktopState>() {
                 let enabled = !state.runtime.state_snapshot().kvm_enabled;
@@ -622,6 +715,7 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         }
         "quit" => {
             if let Some(state) = app.try_state::<DesktopState>() {
+                state.quitting.store(true, Ordering::Relaxed);
                 state.runtime.shutdown();
             }
             app.exit(0);
@@ -632,6 +726,13 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
+    let lightweight = MenuItem::with_id(
+        app,
+        "lightweight",
+        "进入后台轻量模式 (释放界面内存)",
+        true,
+        None::<&str>,
+    )?;
     let toggle_kvm = MenuItem::with_id(
         app,
         "toggle-kvm",
@@ -653,8 +754,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &toggle_kvm, &panic, &check_update, &quit])?;
+    let quit = MenuItem::with_id(app, "quit", "彻底退出 MeshDesk", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[&show, &lightweight, &toggle_kvm, &panic, &check_update, &quit],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("meshdesk-tray")
         .menu(&menu)
@@ -724,6 +828,8 @@ pub fn run() {
             app.manage(DesktopState {
                 runtime: runtime.clone(),
                 controller: Mutex::new(controller),
+                quitting: AtomicBool::new(false),
+                close_to_lightweight: AtomicBool::new(true),
             });
             spawn_runtime_forwarder(app.handle().clone(), runtime.subscribe());
             spawn_kvm_loop(app.handle().clone());
@@ -758,7 +864,43 @@ pub fn run() {
             get_audit_events,
             clear_audit_events,
             toggle_node_sshd,
+            enter_lightweight_mode,
+            get_runtime_stats,
+            set_close_to_lightweight,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MeshDesk");
+        .build(tauri::generate_context!())
+        .expect("error while building MeshDesk")
+        .run(|app, event| match event {
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::CloseRequested { api, .. },
+                ..
+            } if label == "main" => {
+                let should_hide = app
+                    .try_state::<DesktopState>()
+                    .map(|state| {
+                        !state.quitting.load(Ordering::Relaxed)
+                            && state.close_to_lightweight.load(Ordering::Relaxed)
+                    })
+                    .unwrap_or(false);
+                if should_hide {
+                    api.prevent_close();
+                    enter_lightweight_mode_internal(app);
+                }
+            }
+            RunEvent::ExitRequested { api, .. } => {
+                let quitting = app
+                    .try_state::<DesktopState>()
+                    .map(|state| state.quitting.load(Ordering::Relaxed))
+                    .unwrap_or(true);
+                if !quitting {
+                    api.prevent_exit();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                show_main_window(app);
+            }
+            _ => {}
+        });
 }

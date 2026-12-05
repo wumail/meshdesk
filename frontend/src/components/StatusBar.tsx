@@ -1,4 +1,13 @@
-import { ArrowDownToLine, Crosshair, Loader2, Server, Sparkles, Wifi } from "lucide-react";
+import {
+  ArrowDownToLine,
+  Crosshair,
+  Feather,
+  Loader2,
+  Server,
+  Sparkles,
+  Wifi,
+} from "lucide-react";
+import type { RuntimeStats } from "../lib/ipc";
 import type { UpdaterSnapshot } from "../lib/updater";
 import { cn } from "../lib/utils";
 import { isMacPlatform } from "../lib/views";
@@ -6,10 +15,14 @@ import { useMesh } from "../store/MeshProvider";
 
 export function StatusBar({
   updater,
+  runtimeStats,
   onOpenUpdates,
+  onToggleCloseToLightweight,
 }: {
   updater: UpdaterSnapshot;
+  runtimeStats: RuntimeStats | null;
   onOpenUpdates: () => void;
+  onToggleCloseToLightweight: () => void;
 }) {
   const { snapshot } = useMesh();
   if (!snapshot) return null;
@@ -20,6 +33,7 @@ export function StatusBar({
   const mac = isMacPlatform();
   const hasUpdate = updater.status === "available" && Boolean(updater.latestVersion);
   const checking = updater.status === "checking";
+  const closeToLight = runtimeStats?.closeToLightweight ?? true;
 
   return (
     <footer className="statusbar flex h-[26px] w-full shrink-0 items-center justify-between gap-3 px-3">
@@ -53,16 +67,46 @@ export function StatusBar({
         </span>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2.5">
-        <div className="mono hidden items-center gap-2.5 text-[11px] text-[#7d8696] lg:flex">
+      <div className="flex shrink-0 items-center gap-2">
+        <div className="mono hidden items-center gap-2 text-[11px] text-[#7d8696] xl:flex">
           <span>{mac ? "⌘K" : "Ctrl+K"} 命令面板</span>
           <span className="text-white/15">·</span>
-          <span>{mac ? "⌘1-5" : "Ctrl+1-5"} 切换视图</span>
+          <span>{mac ? "⌘1-5" : "Ctrl+1-5"} 视图</span>
           <span className="text-white/15">·</span>
           <span>⌃⌥⇧Esc 紧急释放</span>
         </div>
 
-        <span className="hidden h-3 w-px bg-white/10 lg:block" />
+        {runtimeStats ? (
+          <>
+            <span className="hidden h-3 w-px bg-white/10 xl:block" />
+            <span
+              className="mono hidden text-[11px] text-[#8f97a6] sm:inline"
+              title="Rust 核心进程常驻内存 (RSS)"
+            >
+              内存 {Math.round(runtimeStats.processRssMb)} MB
+            </span>
+            <button
+              type="button"
+              onClick={onToggleCloseToLightweight}
+              title={
+                closeToLight
+                  ? "当前关闭窗口时自动进入后台轻量模式（释放 WebView 内存），点击改为直接退出"
+                  : "当前关闭窗口时直接退出，点击改为转入后台轻量模式"
+              }
+              className={cn(
+                "mono hidden h-[19px] items-center gap-1 rounded px-1.5 text-[10.5px] transition md:flex",
+                closeToLight
+                  ? "text-emerald-300/90 hover:bg-emerald-500/12"
+                  : "text-[#7d8696] hover:bg-white/[0.06] hover:text-slate-200",
+              )}
+            >
+              <Feather size={10} />
+              <span>{closeToLight ? "关闭→轻量" : "关闭→退出"}</span>
+            </button>
+          </>
+        ) : null}
+
+        <span className="h-3 w-px bg-white/10" />
 
         <button
           type="button"

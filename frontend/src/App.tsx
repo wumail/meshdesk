@@ -8,7 +8,7 @@ import { StatusBar } from "./components/StatusBar";
 import { TopToolbar } from "./components/TopToolbar";
 import { UpdateModal } from "./components/UpdateModal";
 import { ToastStack } from "./components/ui";
-import { api, isTauri } from "./lib/ipc";
+import { api, isTauri, type RuntimeStats } from "./lib/ipc";
 import { useAppUpdater } from "./lib/updater";
 import { VIEWS, type DesktopPageProps, type TerminalRequest, type ViewKey } from "./lib/views";
 import { MeshProvider, useMesh } from "./store/MeshProvider";
@@ -35,6 +35,7 @@ function AppContent() {
   const [updateOpen, setUpdateOpen] = useState(false);
   const [pairingPeer, setPairingPeer] = useState<DiscoveredPeer | null>(null);
   const [terminalRequest, setTerminalRequest] = useState<TerminalRequest | null>(null);
+  const [runtimeStats, setRuntimeStats] = useState<RuntimeStats | null>(null);
   const requestSeq = useRef(0);
 
   const updater = useAppUpdater({
@@ -52,6 +53,50 @@ function AppContent() {
       void updater.checkForUpdate();
     }
   }, [updater]);
+
+  const enterLightweight = useCallback(() => {
+    if (!isTauri) {
+      toast("后台轻量模式将在桌面端销毁 WebView 窗口并驻留系统托盘（浏览器预览仅作演示）", "info");
+      return;
+    }
+    void api.enterLightweightMode().catch((err) => {
+      toast(`进入轻量模式失败：${String(err)}`, "error");
+    });
+  }, [toast]);
+
+  const toggleCloseToLightweight = useCallback(() => {
+    const next = !(runtimeStats?.closeToLightweight ?? true);
+    void api
+      .setCloseToLightweight(next)
+      .then((saved) => {
+        setRuntimeStats((prev) => (prev ? { ...prev, closeToLightweight: saved } : prev));
+        toast(
+          saved ? "关闭窗口时将自动转入后台轻量模式" : "关闭窗口时将直接退出 MeshDesk",
+          "info",
+        );
+      })
+      .catch((err) => {
+        toast(`切换设置失败：${String(err)}`, "error");
+      });
+  }, [runtimeStats?.closeToLightweight, toast]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const poll = () => {
+      void api
+        .getRuntimeStats()
+        .then((stats) => {
+          if (!cancelled) setRuntimeStats(stats);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauri) return;
@@ -179,6 +224,7 @@ function AppContent() {
         onChangeView={goView}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenPairing={() => openPairing()}
+        onEnterLightweight={enterLightweight}
       />
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <DeviceSidebar onOpenPairing={openPairing} onOpenTerminal={openTerminal} />
@@ -186,7 +232,12 @@ function AppContent() {
           <Page onOpenTerminal={openTerminal} terminalRequest={terminalRequest} />
         </main>
       </div>
-      <StatusBar updater={updater.state} onOpenUpdates={openUpdates} />
+      <StatusBar
+        updater={updater.state}
+        runtimeStats={runtimeStats}
+        onOpenUpdates={openUpdates}
+        onToggleCloseToLightweight={toggleCloseToLightweight}
+      />
       <ToastStack />
       <CommandPalette
         open={paletteOpen}
@@ -195,6 +246,7 @@ function AppContent() {
         onOpenTerminal={openTerminal}
         onOpenPairing={() => openPairing()}
         onOpenUpdates={openUpdates}
+        onEnterLightweight={enterLightweight}
       />
       <PairingModal open={pairingOpen} onClose={() => setPairingOpen(false)} initialPeer={pairingPeer} />
       <UpdateModal

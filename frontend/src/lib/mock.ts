@@ -607,6 +607,7 @@ export class MockBackend {
   private taskTimer: number;
   private lamport = 42;
   private seq = 0;
+  private closeToLightweight = true;
 
   constructor() {
     this.state = seedState();
@@ -1629,6 +1630,29 @@ export class MockBackend {
       telemetry.updated_at = now;
       this.emit("mesh:telemetry", telemetry);
     }
+  }
+
+  async getRuntimeStats(): Promise<{
+    processRssMb: number;
+    lightweightMode: boolean;
+    closeToLightweight: boolean;
+    connectedPeers: number;
+  }> {
+    return {
+      processRssMb: 28.4,
+      lightweightMode: false,
+      closeToLightweight: this.closeToLightweight,
+      connectedPeers: this.state.nodes.filter((n) => !n.is_local && n.status === "online").length,
+    };
+  }
+
+  async setCloseToLightweight(enabled: boolean): Promise<boolean> {
+    this.closeToLightweight = enabled;
+    return enabled;
+  }
+
+  async enterLightweightMode(): Promise<void> {
+    /* preview stub */
   }
 
   // -------------------------------------------------------------------------

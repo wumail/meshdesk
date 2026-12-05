@@ -24,6 +24,13 @@ import type {
 } from "../types/mesh";
 import { MockBackend } from "./mock";
 
+export interface RuntimeStats {
+  processRssMb: number;
+  lightweightMode: boolean;
+  closeToLightweight: boolean;
+  connectedPeers: number;
+}
+
 export const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -220,6 +227,21 @@ export const api = {
     return isTauri
       ? invoke<void>("toggle_node_sshd", { nodeId, enable })
       : mock.toggleNodeSshd(nodeId, enable);
+  },
+
+  // Runtime & lightweight background mode --------------------------------------
+  enterLightweightMode(): Promise<void> {
+    return isTauri ? invoke<void>("enter_lightweight_mode") : mock.enterLightweightMode();
+  },
+
+  getRuntimeStats(): Promise<RuntimeStats> {
+    return isTauri ? invoke<RuntimeStats>("get_runtime_stats") : mock.getRuntimeStats();
+  },
+
+  setCloseToLightweight(enabled: boolean): Promise<boolean> {
+    return isTauri
+      ? invoke<boolean>("set_close_to_lightweight", { enabled })
+      : mock.setCloseToLightweight(enabled);
   },
 
   // Events ---------------------------------------------------------------------

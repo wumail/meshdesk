@@ -2,6 +2,7 @@ import {
   Activity,
   Clipboard,
   Crosshair,
+  Feather,
   Keyboard,
   Network,
   Plus,
@@ -30,11 +31,13 @@ export function TopToolbar({
   onChangeView,
   onOpenPalette,
   onOpenPairing,
+  onEnterLightweight,
 }: {
   view: ViewKey;
   onChangeView: (view: ViewKey) => void;
   onOpenPalette: () => void;
   onOpenPairing: () => void;
+  onEnterLightweight: () => void;
 }) {
   const { snapshot, execute, setSelectedNodeId } = useMesh();
   const mac = isMacPlatform();
@@ -154,6 +157,16 @@ export function TopToolbar({
         <button type="button" className="native-btn h-[28px] px-2.5" onClick={onOpenPairing}>
           <Plus size={13} className="text-blue-400" />
           <span>配对</span>
+        </button>
+
+        <button
+          type="button"
+          className="native-btn h-[28px] px-2.5 text-[#a3aab8]"
+          title="释放界面内存，转入系统托盘后台轻量运行（KVM、剪贴板与 SSH 保持在线）"
+          onClick={onEnterLightweight}
+        >
+          <Feather size={13} className="text-emerald-400" />
+          <span className="hidden xl:inline">轻量后台</span>
         </button>
 
         <button

@@ -3,7 +3,10 @@
 use chrono::Utc;
 use meshdesk_proto::{GpuStats, HostTelemetry, NodeId};
 use std::process::Command;
-use sysinfo::{Disks, System};
+use sysinfo::{
+    get_current_pid, CpuRefreshKind, Disks, MemoryRefreshKind, ProcessesToUpdate, RefreshKind,
+    System,
+};
 
 use crate::audit::PlatformAuditState;
 
@@ -12,6 +15,7 @@ use crate::audit::PlatformAuditState;
 pub struct TelemetryCollector {
     system: System,
     disks: Disks,
+    last_gpus: Vec<GpuStats>,
 }
 
 impl Default for TelemetryCollector {
@@ -22,14 +26,31 @@ impl Default for TelemetryCollector {
 
 impl TelemetryCollector {
     pub fn new() -> Self {
-        let mut system = System::new_all();
+        let refresh = RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::everything())
+            .with_memory(MemoryRefreshKind::everything());
+        let mut system = System::new_with_specifics(refresh);
         system.refresh_cpu_usage();
         let disks = Disks::new_with_refreshed_list();
-        Self { system, disks }
+        Self {
+            system,
+            disks,
+            last_gpus: Vec::new(),
+        }
     }
 
     /// Collect a fresh snapshot for this node.
     pub fn collect(&mut self, node_id: &NodeId, platform: PlatformAuditState) -> HostTelemetry {
+        self.collect_with_options(node_id, platform, true)
+    }
+
+    /// Collect a snapshot, optionally skipping expensive GPU subprocess probes.
+    pub fn collect_with_options(
+        &mut self,
+        node_id: &NodeId,
+        platform: PlatformAuditState,
+        probe_gpu: bool,
+    ) -> HostTelemetry {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         self.disks.refresh(true);
@@ -37,6 +58,9 @@ impl TelemetryCollector {
         let cpu_pct = self.system.global_cpu_usage();
         let mem_total_mb = self.system.total_memory() / (1024 * 1024);
         let mem_used_mb = self.system.used_memory() / (1024 * 1024);
+        if probe_gpu || self.last_gpus.is_empty() {
+            self.last_gpus = detect_gpus();
+        }
 
         let (disk_used_gb, disk_total_gb) = self.disk_usage();
         HostTelemetry {
@@ -46,7 +70,7 @@ impl TelemetryCollector {
             mem_total_mb,
             disk_used_gb,
             disk_total_gb,
-            gpus: detect_gpus(),
+            gpus: self.last_gpus.clone(),
             active_ssh_sessions: platform.active_ssh_sessions,
             sshd_running: platform.sshd_running,
             uptime_sec: System::uptime(),
@@ -123,6 +147,18 @@ pub fn detect_gpus() -> Vec<GpuStats> {
     gpus
 }
 
+/// Resident memory usage (MiB) of the current MeshDesk process without scanning all OS processes.
+pub fn current_process_rss_mb() -> f64 {
+    let Ok(pid) = get_current_pid() else {
+        return 0.0;
+    };
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), false);
+    sys.process(pid)
+        .map(|process| process.memory() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +171,9 @@ mod tests {
         assert!(telemetry.mem_total_mb > 0);
         assert!(!telemetry.updated_at.is_empty());
         assert!(telemetry.cpu_pct >= 0.0);
+        let light = collector.collect_with_options(&"local".to_string(), PlatformAuditState::default(), false);
+        assert_eq!(light.node_id, "local");
+        assert!(current_process_rss_mb() > 0.0);
         let _ = detect_gpus();
     }
 }

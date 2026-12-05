@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   ArrowLeftRight,
@@ -29,11 +29,13 @@ import { NodeGlyph } from "../components/NodeVisuals";
 import { Switch } from "../components/ui";
 
 export function MiniControlCenter() {
-  const { snapshot, loading, execute, toast } = useMesh();
+  const { snapshot, loading, execute, refresh, toast } = useMesh();
   const [stats, setStats] = useState<RuntimeStats | null>(null);
   const [pinned, setPinned] = useState(false);
   const [dropHoverNodeId, setDropHoverNodeId] = useState<string | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
+  const [miniVisible, setMiniVisible] = useState(true);
+  const readySentRef = useRef(false);
 
   useEffect(() => {
     document.title = "MeshDesk · 轻量控制台";
@@ -89,6 +91,48 @@ export function MiniControlCenter() {
   }, [execute, snapshot?.nodes, toast]);
 
   useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<boolean>("mini:visibility", (event) => {
+          if (!cancelled) {
+            setMiniVisible(Boolean(event.payload));
+          }
+        }),
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!snapshot || readySentRef.current) return;
+    readySentRef.current = true;
+    let cancelled = false;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      window.requestAnimationFrame(() => {
+        if (!cancelled) {
+          void api.miniReady();
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(raf1);
+    };
+  }, [snapshot]);
+
+  useEffect(() => {
+    if (!miniVisible) return;
     let cancelled = false;
     const poll = () => {
       void api
@@ -101,12 +145,13 @@ export function MiniControlCenter() {
         .catch(() => {});
     };
     poll();
+    void refresh();
     const timer = window.setInterval(poll, 8_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [miniVisible, refresh]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -225,7 +270,7 @@ export function MiniControlCenter() {
           </span>
           <span
             className="mini-pill-live mono inline-flex h-[19px] items-center gap-1 rounded-full border px-2 text-[10.5px]"
-            title="当前进程物理内存（含 Mini 弹窗；收起 Mini 后回落至纯后台低占用）"
+            title="当前进程物理内存（Mini 弹窗常驻保活实现秒开）"
           >
             <span className="mini-pill-dot h-1.5 w-1.5 rounded-full" />
             轻量 {stats ? `${Math.round(stats.processRssMb)} MB` : "模式"}
@@ -271,7 +316,7 @@ export function MiniControlCenter() {
             type="button"
             className="icon-btn h-6 w-6"
             onClick={dismiss}
-            title="收起至托盘（释放 Mini 界面内存）"
+            title="收起至托盘（再次点击秒开）"
           >
             <X size={13} />
           </button>

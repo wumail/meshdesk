@@ -52,7 +52,13 @@ interface MeshContextValue {
 
 const MeshContext = createContext<MeshContextValue | null>(null);
 
-export function MeshProvider({ children }: { children: ReactNode }) {
+export function MeshProvider({
+  children,
+  skipKeymap = false,
+}: {
+  children: ReactNode;
+  skipKeymap?: boolean;
+}) {
   const [snapshot, setSnapshot] = useState<MeshStateSnapshot | null>(null);
   const [keymap, setKeymap] = useState<RemapMatrixConfig | null>(null);
   const [loading, setLoading] = useState(true);
@@ -106,10 +112,13 @@ export function MeshProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     (async () => {
       try {
-        const [state, map] = await Promise.all([api.getMeshState(), api.getKeymapConfig()]);
+        const [state, map] = await Promise.all([
+          api.getMeshState(),
+          skipKeymap ? Promise.resolve(null) : api.getKeymapConfig(),
+        ]);
         if (cancelled) return;
         setSnapshot(state);
-        setKeymap(map);
+        if (map) setKeymap(map);
         setError(null);
       } catch (err) {
         if (!cancelled) setError(String(err));
@@ -120,7 +129,7 @@ export function MeshProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [skipKeymap]);
 
   useEffect(() => {
     let cancelled = false;

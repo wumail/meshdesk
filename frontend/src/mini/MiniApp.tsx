@@ -5,7 +5,7 @@ import { MiniControlCenter } from "./MiniControlCenter";
 
 export default function MiniApp() {
   return (
-    <MeshProvider>
+    <MeshProvider skipKeymap>
       <MiniControlCenter />
       <ToastStack compact />
     </MeshProvider>

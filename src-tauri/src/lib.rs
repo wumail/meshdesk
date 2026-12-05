@@ -55,6 +55,9 @@ pub struct DesktopState {
     last_hud_state: Mutex<Option<(String, bool)>>,
     mini_opened_at: Mutex<Option<Instant>>,
     mini_closed_at: Mutex<Option<Instant>>,
+    mini_ready: AtomicBool,
+    mini_pending_show: AtomicBool,
+    mini_anchor_pos: Mutex<Option<(f64, f64)>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -422,6 +425,22 @@ fn open_main_window(
 #[tauri::command(rename_all = "camelCase")]
 fn dismiss_mini_window(app: AppHandle) -> Result<(), String> {
     close_mini_window(&app);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn mini_ready(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    state.mini_ready.store(true, Ordering::Relaxed);
+    if state.mini_pending_show.swap(false, Ordering::Relaxed) {
+        let (x, y) = state
+            .mini_anchor_pos
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(|| compute_mini_position(&app, None));
+        if let Some(window) = app.get_webview_window("mini") {
+            reveal_mini_window(&app, &window, x, y);
+        }
+    }
     Ok(())
 }
 
@@ -796,7 +815,7 @@ fn forward_runtime_event(app: &AppHandle, event: MeshRuntimeEvent) {
 }
 
 fn emit_or_warn<T: Serialize + Clone>(app: &AppHandle, name: &str, payload: T) {
-    if app.get_webview_window("main").is_none() && app.get_webview_window("mini").is_none() {
+    if app.get_webview_window("main").is_none() && !is_mini_visible(app) {
         return;
     }
     if let Err(error) = app.emit(name, payload) {
@@ -1000,24 +1019,29 @@ fn round_ns_view_layers(view: &objc2_app_kit::NSView, radius: f64) {
 }
 
 #[cfg(target_os = "macos")]
+fn apply_macos_rounded_corners_on_main(win: &WebviewWindow, radius: f64) {
+    let Ok(ns_win_ptr) = win.ns_window() else {
+        return;
+    };
+    let ns_window = unsafe { &*(ns_win_ptr as *const objc2_app_kit::NSWindow) };
+    ns_window.setOpaque(false);
+    ns_window.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
+    if let Some(content_view) = ns_window.contentView() {
+        round_ns_view_layers(&content_view, radius);
+        let subviews = content_view.subviews();
+        for idx in 0..subviews.count() {
+            let sub = subviews.objectAtIndex(idx);
+            round_ns_view_layers(&sub, radius);
+        }
+    }
+    ns_window.invalidateShadow();
+}
+
+#[cfg(target_os = "macos")]
 fn apply_macos_rounded_corners(window: &WebviewWindow, radius: f64) {
     let win = window.clone();
     let _ = window.run_on_main_thread(move || {
-        let Ok(ns_win_ptr) = win.ns_window() else {
-            return;
-        };
-        let ns_window = unsafe { &*(ns_win_ptr as *const objc2_app_kit::NSWindow) };
-        ns_window.setOpaque(false);
-        ns_window.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
-        if let Some(content_view) = ns_window.contentView() {
-            round_ns_view_layers(&content_view, radius);
-            let subviews = content_view.subviews();
-            for idx in 0..subviews.count() {
-                let sub = subviews.objectAtIndex(idx);
-                round_ns_view_layers(&sub, radius);
-            }
-        }
-        ns_window.invalidateShadow();
+        apply_macos_rounded_corners_on_main(&win, radius);
     });
 }
 
@@ -1128,13 +1152,15 @@ fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) 
         match builder.build() {
             Ok(window) => {
                 #[cfg(target_os = "macos")]
-                {
-                    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-                    apply_macos_rounded_corners(&window, 24.0);
-                }
-                let _ = window.set_position(LogicalPosition::new(x, y));
-                let _ = window.set_ignore_cursor_events(true);
-                let _ = window.show();
+                let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+                let win = window.clone();
+                let _ = window.run_on_main_thread(move || {
+                    #[cfg(target_os = "macos")]
+                    apply_macos_rounded_corners_on_main(&win, 24.0);
+                    let _ = win.set_position(LogicalPosition::new(x, y));
+                    let _ = win.set_ignore_cursor_events(true);
+                    let _ = win.show();
+                });
             }
             Err(error) => debug!(%error, "create HUD overlay window failed"),
         }
@@ -1191,24 +1217,58 @@ fn compute_mini_position(app: &AppHandle, anchor: Option<Rect>) -> (f64, f64) {
     (x, y)
 }
 
-fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
+fn is_mini_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("mini")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn reveal_mini_window(app: &AppHandle, window: &WebviewWindow, x: f64, y: f64) {
     if let Some(state) = app.try_state::<DesktopState>() {
+        state.mini_pending_show.store(false, Ordering::Relaxed);
         *state
             .mini_opened_at
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+        let _ = app.emit_to("mini", "mesh:state", state.runtime.state_snapshot());
+    }
+    let _ = app.emit_to("mini", "mini:visibility", true);
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        apply_macos_rounded_corners_on_main(&win, 16.0);
+        let _ = win.set_position(LogicalPosition::new(x, y));
+        let _ = win.show();
+        let _ = win.set_focus();
+    });
+}
+
+fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
+    let (x, y) = compute_mini_position(app, anchor);
+    if let Some(state) = app.try_state::<DesktopState>() {
+        *state
+            .mini_anchor_pos
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((x, y));
     }
     if let Some(window) = app.get_webview_window("mini") {
-        if let Some(rect) = anchor {
-            let (x, y) = compute_mini_position(app, Some(rect));
-            let _ = window.set_position(LogicalPosition::new(x, y));
+        let ready = app
+            .try_state::<DesktopState>()
+            .map(|state| state.mini_ready.load(Ordering::Relaxed))
+            .unwrap_or(true);
+        if ready {
+            reveal_mini_window(app, &window, x, y);
+        } else if let Some(state) = app.try_state::<DesktopState>() {
+            state.mini_pending_show.store(true, Ordering::Relaxed);
         }
-        let _ = window.show();
-        let _ = window.set_focus();
         return;
     }
 
-    let (x, y) = compute_mini_position(app, anchor);
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.mini_ready.store(false, Ordering::Relaxed);
+        state.mini_pending_show.store(true, Ordering::Relaxed);
+    }
+
     #[cfg(target_os = "macos")]
     let mini_url = "index.html?mode=mini&vibrancy=macos";
     #[cfg(not(target_os = "macos"))]
@@ -1249,8 +1309,24 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
                 apply_macos_rounded_corners(&window, 16.0);
             }
             let _ = window.set_position(LogicalPosition::new(x, y));
-            let _ = window.show();
-            let _ = window.set_focus();
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                let Some(state) = app_handle.try_state::<DesktopState>() else {
+                    return;
+                };
+                if state.mini_pending_show.swap(false, Ordering::Relaxed) {
+                    state.mini_ready.store(true, Ordering::Relaxed);
+                    let (fx, fy) = state
+                        .mini_anchor_pos
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .unwrap_or((x, y));
+                    if let Some(w) = app_handle.get_webview_window("mini") {
+                        reveal_mini_window(&app_handle, &w, fx, fy);
+                    }
+                }
+            });
         }
         Err(error) => warn!(%error, "create mini control center webview failed"),
     }
@@ -1258,15 +1334,15 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
 
 fn close_mini_window(app: &AppHandle) {
     if let Some(state) = app.try_state::<DesktopState>() {
+        state.mini_pending_show.store(false, Ordering::Relaxed);
         *state
             .mini_closed_at
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
     }
     if let Some(window) = app.get_webview_window("mini") {
-        let _ = window.clear_all_browsing_data();
-        let _ = window.destroy();
-        schedule_memory_reclaim_and_tray_refresh(app.clone());
+        let _ = window.hide();
+        let _ = app.emit_to("mini", "mini:visibility", false);
     }
 }
 
@@ -1745,7 +1821,7 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
 
     match id {
         "toggle-mini" => {
-            if app.get_webview_window("mini").is_some() {
+            if is_mini_visible(app) {
                 close_mini_window(app);
             } else {
                 open_mini_window(app, None);
@@ -1827,7 +1903,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             } = event
             {
                 let app = tray.app_handle();
-                if app.get_webview_window("mini").is_some() {
+                if is_mini_visible(app) {
                     close_mini_window(app);
                     return;
                 }
@@ -1943,6 +2019,9 @@ pub fn run() {
                 ))),
                 mini_opened_at: Mutex::new(None),
                 mini_closed_at: Mutex::new(None),
+                mini_ready: AtomicBool::new(false),
+                mini_pending_show: AtomicBool::new(false),
+                mini_anchor_pos: Mutex::new(None),
             });
             spawn_runtime_forwarder(app.handle().clone(), runtime.subscribe());
             spawn_kvm_loop(app.handle().clone());
@@ -1987,6 +2066,7 @@ pub fn run() {
             enter_lightweight_mode,
             open_main_window,
             dismiss_mini_window,
+            mini_ready,
             set_mini_pinned,
             quit_app,
             get_runtime_stats,
@@ -2018,24 +2098,39 @@ pub fn run() {
             }
             RunEvent::WindowEvent {
                 label,
+                event: WindowEvent::CloseRequested { api, .. },
+                ..
+            } if label == "mini" => {
+                let quitting = app
+                    .try_state::<DesktopState>()
+                    .map(|state| state.quitting.load(Ordering::Relaxed))
+                    .unwrap_or(false);
+                if !quitting {
+                    api.prevent_close();
+                    close_mini_window(app);
+                }
+            }
+            RunEvent::WindowEvent {
+                label,
                 event: WindowEvent::Focused(false),
                 ..
             } if label == "mini" => {
-                let should_close = app
-                    .try_state::<DesktopState>()
-                    .map(|state| {
-                        if state.mini_pinned.load(Ordering::Relaxed) {
-                            return false;
-                        }
-                        let grace_passed = state
-                            .mini_opened_at
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner())
-                            .map(|opened| opened.elapsed() > Duration::from_millis(350))
-                            .unwrap_or(true);
-                        grace_passed
-                    })
-                    .unwrap_or(false);
+                let should_close = is_mini_visible(app)
+                    && app
+                        .try_state::<DesktopState>()
+                        .map(|state| {
+                            if state.mini_pinned.load(Ordering::Relaxed) {
+                                return false;
+                            }
+                            let grace_passed = state
+                                .mini_opened_at
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .map(|opened| opened.elapsed() > Duration::from_millis(350))
+                                .unwrap_or(true);
+                            grace_passed
+                        })
+                        .unwrap_or(false);
                 if should_close {
                     close_mini_window(app);
                 }

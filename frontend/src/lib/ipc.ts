@@ -268,6 +268,10 @@ export const api = {
     return isTauri ? invoke<void>("dismiss_mini_window") : mock.dismissMiniWindow();
   },
 
+  miniReady(): Promise<void> {
+    return isTauri ? invoke<void>("mini_ready") : Promise.resolve();
+  },
+
   setMiniPinned(pinned: boolean): Promise<boolean> {
     return isTauri
       ? invoke<boolean>("set_mini_pinned", { pinned })

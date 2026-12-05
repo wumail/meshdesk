@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-agent"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "meshdesk-core",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-desktop"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "meshdesk-core",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-input"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-proto"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
 ]

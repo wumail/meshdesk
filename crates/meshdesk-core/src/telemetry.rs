@@ -105,17 +105,25 @@ impl TelemetryCollector {
     }
 }
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Detect NVIDIA GPUs via `nvidia-smi`, and label Apple Silicon GPUs on macOS.
 pub fn detect_gpus() -> Vec<GpuStats> {
     let mut gpus = Vec::new();
 
-    if let Ok(output) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    if let Ok(output) = cmd.output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {

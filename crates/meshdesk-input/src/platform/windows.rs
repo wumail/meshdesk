@@ -27,10 +27,12 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
@@ -40,15 +42,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetCursorPos,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-    LLKHF_INJECTED, LLMHF_INJECTED, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    XBUTTON1,
+    CallNextHookEx, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW,
+    SendMessageTimeoutW, SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MONITORINFOF_PRIMARY, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL, WHEEL_DELTA, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_COPYDATA, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
 };
 
 use crate::keymap::{logical_to_win, win_translate, WinKeyCode};
@@ -73,9 +75,13 @@ extern "system" {
 
 /// `OpenProcessToken` + `GetTokenInformation(TokenElevation)`.
 pub fn is_elevated() -> bool {
+    is_process_elevated(unsafe { GetCurrentProcess() })
+}
+
+fn is_process_elevated(process: HANDLE) -> bool {
     unsafe {
         let mut token: HANDLE = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return false;
         }
         let mut elevation: TOKEN_ELEVATION = zeroed();
@@ -89,6 +95,80 @@ pub fn is_elevated() -> bool {
         );
         CloseHandle(token);
         ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+fn to_wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Relaunch the current Windows executable with an elevated UAC token.
+pub fn relaunch_as_admin() -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| anyhow!("无法定位当前程序路径: {e}"))?;
+    let exe_str = exe.to_string_lossy();
+    let op = to_wide_null("runas");
+    let file = to_wide_null(&exe_str);
+    let args = to_wide_null("--elevated-relaunch");
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            args.as_ptr(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err(anyhow!("管理员提权被取消或失败"));
+    }
+    Ok(())
+}
+
+/// When an elevated Windows instance launches while a non-elevated instance is
+/// already holding the single-instance lock, ask the non-elevated instance to exit
+/// cleanly so the elevated instance can take over.
+pub fn handoff_existing_non_elevated_instance(identifier: &str) -> bool {
+    if !is_elevated() {
+        return false;
+    }
+    unsafe {
+        let class_name = to_wide_null(&format!("{identifier}-sic"));
+        let window_name = to_wide_null(&format!("{identifier}-siw"));
+        let hwnd = FindWindowW(class_name.as_ptr(), window_name.as_ptr());
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            // Failed to open existing process — likely already elevated / protected.
+            return false;
+        }
+        let other_elevated = is_process_elevated(process);
+        CloseHandle(process);
+        if other_elevated {
+            return false;
+        }
+        let payload = b"\0--replace-with-elevated";
+        let cds = COPYDATASTRUCT {
+            dwData: 1543,
+            cbData: payload.len() as u32,
+            lpData: payload.as_ptr() as *mut c_void,
+        };
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            0,
+            &cds as *const COPYDATASTRUCT as LPARAM,
+            SMTO_NORMAL,
+            2_000,
+            ptr::null_mut(),
+        ) != 0
     }
 }
 

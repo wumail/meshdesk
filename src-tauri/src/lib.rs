@@ -559,11 +559,32 @@ fn set_desktop_preferences(
 fn open_accessibility_settings() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        if !platform::has_accessibility_permission() {
+            // Ad-hoc builds produce a new CDHash per release, which leaves stale
+            // checked entries in macOS TCC; reset once and re-register this binary.
+            let _ = std::process::Command::new("tccutil")
+                .args(["reset", "Accessibility", "io.meshdesk.app"])
+                .status();
+            let _ = platform::request_accessibility_permission();
+        }
         std::process::Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
             .spawn()
             .map_err(err)?;
     }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn relaunch_as_admin(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    platform::relaunch_as_admin().map_err(err)?;
+    state.quitting.store(true, Ordering::Relaxed);
+    state.runtime.shutdown();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        app_handle.exit(0);
+    });
     Ok(())
 }
 
@@ -920,27 +941,32 @@ fn spawn_env_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut last_displays = platform::detect_displays();
         let mut last_accessibility = platform::has_accessibility_permission();
+        let mut last_elevated = is_process_elevated();
+        let mut ticks: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
+            ticks = ticks.wrapping_add(1);
             let Some(state) = app.try_state::<DesktopState>() else {
                 continue;
             };
             if state.quitting.load(Ordering::Relaxed) {
                 break;
             }
+            if ticks % 3 == 0 {
+                let _ = state.runtime.refresh_local_ip();
+            }
             let displays = platform::detect_displays();
             let accessibility = platform::has_accessibility_permission();
+            let elevated = is_process_elevated();
             let displays_changed = displays != last_displays;
             let access_changed = accessibility != last_accessibility;
+            let elevated_changed = elevated != last_elevated;
 
-            if displays_changed || access_changed {
+            if displays_changed || access_changed || elevated_changed {
                 last_displays = displays.clone();
                 last_accessibility = accessibility;
-                state.runtime.update_local_displays(
-                    displays,
-                    is_process_elevated(),
-                    accessibility,
-                );
+                last_elevated = elevated;
+                state.runtime.update_local_displays(displays, elevated, accessibility);
                 sync_controller_config(&state);
             }
 
@@ -1946,8 +1972,27 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     init_tracing();
 
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::args().any(|arg| arg == "--elevated-relaunch") {
+            std::thread::sleep(Duration::from_millis(800));
+        } else if platform::is_elevated()
+            && platform::handoff_existing_non_elevated_instance("io.meshdesk.app")
+        {
+            std::thread::sleep(Duration::from_millis(800));
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if argv.iter().any(|arg| arg == "--replace-with-elevated") && !is_process_elevated() {
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    state.quitting.store(true, Ordering::Relaxed);
+                    state.runtime.shutdown();
+                }
+                app.exit(0);
+                return;
+            }
             if !argv.iter().any(|arg| arg == "--lightweight" || arg == "--minimized") {
                 show_main_window(app);
             }
@@ -2074,6 +2119,7 @@ pub fn run() {
             set_autostart_enabled,
             set_desktop_preferences,
             open_accessibility_settings,
+            relaunch_as_admin,
             reveal_path,
         ])
         .build(tauri::generate_context!())

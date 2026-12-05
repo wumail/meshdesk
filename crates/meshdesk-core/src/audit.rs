@@ -132,6 +132,9 @@ struct CommandOutput {
     stderr: String,
 }
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 async fn run_command(program: &str, args: &[&str]) -> Option<CommandOutput> {
     let mut command = tokio::process::Command::new(program);
     command
@@ -139,6 +142,8 @@ async fn run_command(program: &str, args: &[&str]) -> Option<CommandOutput> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    command.creation_flags(CREATE_NO_WINDOW);
     match tokio::time::timeout(COMMAND_TIMEOUT, command.output()).await {
         Ok(Ok(output)) => Some(CommandOutput {
             success: output.status.success(),
@@ -153,7 +158,14 @@ async fn run_command(program: &str, args: &[&str]) -> Option<CommandOutput> {
 async fn run_powershell(script: &str) -> Option<CommandOutput> {
     run_command(
         "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
+        &[
+            "-WindowStyle",
+            "Hidden",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ],
     )
     .await
 }

@@ -314,4 +314,4 @@ jobs:
               xattr -cr /Applications/MeshDesk.app && codesign --force --deep --sign - /Applications/MeshDesk.app
               ```
               首次放行后，后续通过应用右下角自动更新升级新版本不再触发拦截。
-            - **Windows**：如弹出 SmartScreen，请点「更多信息 → 仍要运行」；首次防火墙提示请勾选「专用网络 → 允许访问」（`TCP 29710` / `UDP 29711` / `UDP 5353`）。
+            - **Windows**：如弹出 SmartScreen，请点「更多信息 → 仍要运行」；首次防火墙提示请勾选「专用网络 → 允许访问」（`TCP 29710` / `UDP 29711` / `UDP 29712` / `UDP 5353`）。

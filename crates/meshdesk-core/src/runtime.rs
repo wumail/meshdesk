@@ -121,7 +121,8 @@ struct RuntimeInner {
     node_name: String,
     os: OsKind,
     role: NodeRole,
-    advertise_addr: String,
+    advertise_addr: Mutex<String>,
+    advertise_addr_pinned: bool,
     control_port: AtomicU16,
     input_port: AtomicU16,
     event_tx: broadcast::Sender<MeshRuntimeEvent>,
@@ -199,6 +200,8 @@ impl MeshRuntime {
             .with_context(|| format!("bind input UDP socket on {bind_addr}:{input_requested}"))?;
         let input_port = udp.local_addr().context("read UDP address")?.port();
 
+        let advertise_addr_pinned = options.advertise_addr.is_some()
+            || !matches!(bind_addr.as_str(), "0.0.0.0" | "::" | "[::]");
         let advertise_addr =
             options
                 .advertise_addr
@@ -272,7 +275,8 @@ impl MeshRuntime {
             node_name,
             os,
             role,
-            advertise_addr,
+            advertise_addr: Mutex::new(advertise_addr),
+            advertise_addr_pinned,
             control_port: AtomicU16::new(control_port),
             input_port: AtomicU16::new(input_port),
             event_tx,
@@ -320,7 +324,11 @@ impl MeshRuntime {
                 name: inner.node_name.clone(),
                 os: inner.os,
                 role: inner.role,
-                addr: inner.advertise_addr.clone(),
+                addr: inner
+                    .advertise_addr
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone(),
                 control_port: inner.control_port(),
                 input_port: inner.input_port(),
                 fingerprint: inner.identity.fingerprint.clone(),
@@ -366,7 +374,64 @@ impl MeshRuntime {
     }
 
     pub fn advertise_addr(&self) -> String {
-        self.inner.advertise_addr.clone()
+        self.inner
+            .advertise_addr
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Re-detect the best physical LAN IPv4 address and restart discovery if it changed.
+    pub fn refresh_local_ip(&self) -> bool {
+        if self.inner.advertise_addr_pinned {
+            return false;
+        }
+        let next = local_ip().to_string();
+        let changed = {
+            let mut addr = self
+                .inner
+                .advertise_addr
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if *addr == next {
+                false
+            } else {
+                *addr = next.clone();
+                true
+            }
+        };
+        if !changed {
+            return false;
+        }
+        let old_mgr = self
+            .inner
+            .discovery
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(old) = old_mgr {
+            old.shutdown();
+            let local = DiscoveredPeer {
+                node_id: self.inner.node_id.clone(),
+                name: self.inner.node_name.clone(),
+                os: self.inner.os,
+                role: self.inner.role,
+                addr: next,
+                control_port: self.inner.control_port(),
+                input_port: self.inner.input_port(),
+                fingerprint: self.inner.identity.fingerprint.clone(),
+            };
+            let (tx, rx) = mpsc::unbounded_channel();
+            let manager = DiscoveryManager::start(local, tx);
+            *self
+                .inner
+                .discovery
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(manager);
+            spawn_discovery_loop(self.inner.clone(), rx);
+        }
+        self.inner.emit_state();
+        true
     }
 
     pub fn receive_dir(&self) -> PathBuf {
@@ -1263,7 +1328,11 @@ impl RuntimeInner {
             name: self.node_name.clone(),
             os: self.os,
             role: self.role,
-            addr: self.advertise_addr.clone(),
+            addr: self
+                .advertise_addr
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
             control_port: self.control_port(),
             input_port: self.input_port(),
             displays: self
@@ -1712,13 +1781,19 @@ fn push_handle(inner: &Arc<RuntimeInner>, handle: JoinHandle<()>) {
 }
 
 fn local_ip() -> IpAddr {
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|socket| {
-            socket.connect("8.8.8.8:80")?;
-            socket.local_addr()
-        })
-        .map(|addr| addr.ip())
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    if let Some(ip) = crate::discovery::best_lan_ipv4() {
+        return IpAddr::V4(ip);
+    }
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("8.8.8.8:80").is_ok() {
+            if let Ok(SocketAddr::V4(v4)) = socket.local_addr() {
+                if !crate::discovery::is_disallowed_lan_ipv4(*v4.ip()) {
+                    return IpAddr::V4(*v4.ip());
+                }
+            }
+        }
+    }
+    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
 }
 
 /// Bincode-friendly mirror of `InputDatagram`.

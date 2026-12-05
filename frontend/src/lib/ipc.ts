@@ -315,6 +315,10 @@ export const api = {
       : mock.openAccessibilitySettings();
   },
 
+  relaunchAsAdmin(): Promise<void> {
+    return isTauri ? invoke<void>("relaunch_as_admin") : mock.relaunchAsAdmin();
+  },
+
   revealPath(path?: string | null): Promise<void> {
     return isTauri
       ? invoke<void>("reveal_path", { path: path ?? null })

@@ -21,7 +21,8 @@ pub use keymap::{
 };
 pub use platform::{
     capabilities, create_capture, create_injector, default_capture, default_injector,
-    detect_displays, has_accessibility_permission, is_elevated, local_os, CapturedInput,
+    detect_displays, handoff_existing_non_elevated_instance, has_accessibility_permission,
+    is_elevated, local_os, relaunch_as_admin, request_accessibility_permission, CapturedInput,
     InputCapture, InputInjector, NullCapture, NullInjector, PlatformCapabilities,
 };
 pub use remap::{

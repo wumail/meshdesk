@@ -379,8 +379,10 @@ impl ChildKiller for PipeKiller {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let pid = self.pid.to_string();
             let status = std::process::Command::new("taskkill")
+                .creation_flags(0x0800_0000)
                 .arg("/PID")
                 .arg(pid)
                 .arg("/F")
@@ -415,6 +417,11 @@ fn spawn_pipe_process(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
     let mut child = command
         .spawn()
         .with_context(|| format!("spawn pipe-backed shell {shell}"))?;
@@ -794,6 +801,7 @@ fn build_task_command(command_line: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         let mut command = tokio::process::Command::new("cmd");
+        command.creation_flags(0x0800_0000);
         command.arg("/C").arg(command_line);
         command
     }

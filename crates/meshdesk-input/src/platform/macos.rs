@@ -19,6 +19,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use core_foundation::base::TCFType;
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::string::CFString;
 use meshdesk_proto::{DisplayRect, InputEvent, LogicalKey, ModifierMask, MouseButton};
 use parking_lot::Mutex;
 
@@ -117,6 +121,8 @@ const INJECT_MARKER: i64 = 0x4D45_5348; // "MESH"
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> Boolean;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> Boolean;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
 
     fn CGEventTapCreate(
         tap: u32,
@@ -204,6 +210,16 @@ extern "C" {
 /// `AXIsProcessTrusted()` — true when the host app has Accessibility access.
 pub fn has_accessibility_permission() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Prompt macOS TCC for Accessibility access so this exact binary registers in Privacy & Security.
+pub fn request_accessibility_permission() -> bool {
+    unsafe {
+        let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt.cast());
+        let val = CFBoolean::true_value();
+        let dict = CFDictionary::<CFString, CFBoolean>::from_CFType_pairs(&[(key, val)]);
+        AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef().cast()) != 0
+    }
 }
 
 /// Enumerate active displays via `CGGetActiveDisplayList` + `CGDisplayBounds`.

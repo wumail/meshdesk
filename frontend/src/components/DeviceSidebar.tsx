@@ -209,7 +209,10 @@ export function DeviceSidebar({
                 void api
                   .openAccessibilitySettings()
                   .then(() =>
-                    toast("已打开系统设置 → 辅助功能，勾选 MeshDesk 后将自动生效（无需重启）", "info"),
+                    toast(
+                      "已清理旧版签名缓存并触发系统「辅助功能」授权，勾选 MeshDesk 后自动生效（无需重启）",
+                      "info",
+                    ),
                   )
                   .catch((err) => toast(`打开设置失败：${String(err)}`, "error"));
               }}
@@ -217,6 +220,24 @@ export function DeviceSidebar({
               title="点击打开「系统设置 → 隐私与安全性 → 辅助功能」"
             >
               去授权 →
+            </button>
+          ) : !privilegeOk && local?.os === "windows" ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (!isTauri) {
+                  toast("预览模式：在桌面端将弹出 UAC 并以管理员身份重启 MeshDesk", "info");
+                  return;
+                }
+                toast("正在请求 Windows 管理员授权并重启 MeshDesk…", "info");
+                void api
+                  .relaunchAsAdmin()
+                  .catch((err) => toast(`管理员提权失败：${String(err)}`, "error"));
+              }}
+              className="native-badge h-[20px] cursor-pointer border-amber-500/35 bg-amber-500/15 px-1.5 text-amber-200 transition hover:bg-amber-500/25"
+              title="点击以 Windows 管理员身份重启并接管（支持控制 UAC 与管理员窗口）"
+            >
+              提权重启 →
             </button>
           ) : (
             <span

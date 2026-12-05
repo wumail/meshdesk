@@ -139,6 +139,43 @@ pub fn has_accessibility_permission() -> bool {
     }
 }
 
+/// Prompt the OS Accessibility dialog when supported (macOS).
+pub fn request_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_accessibility_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        has_accessibility_permission()
+    }
+}
+
+/// Relaunch elevated as Administrator on Windows.
+pub fn relaunch_as_admin() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::relaunch_as_admin()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(anyhow::anyhow!("Administrator relaunch is only needed on Windows"))
+    }
+}
+
+/// When starting elevated on Windows, ask any existing non-elevated instance to exit cleanly.
+pub fn handoff_existing_non_elevated_instance(identifier: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::handoff_existing_non_elevated_instance(identifier)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = identifier;
+        false
+    }
+}
+
 /// Whether the process is running elevated (Windows) / trusted for
 /// accessibility (macOS).
 pub fn is_elevated() -> bool {

@@ -1700,6 +1700,10 @@ export class MockBackend {
     /* preview stub */
   }
 
+  async relaunchAsAdmin(): Promise<void> {
+    /* preview stub */
+  }
+
   async revealPath(_path?: string | null): Promise<void> {
     /* preview stub */
   }

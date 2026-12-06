@@ -153,7 +153,7 @@ export type InputEvent =
   | { type: "mouse_move_rel"; dx: number; dy: number }
   | { type: "mouse_move_abs"; nx: number; ny: number }
   | { type: "mouse_button"; button: MouseButton; down: boolean }
-  | { type: "mouse_scroll"; dx: number; dy: number }
+  | { type: "mouse_scroll"; dx: number; dy: number; pixel?: boolean }
   | { type: "key"; key: LogicalKey; down: boolean; mods: ModifierMask }
   | { type: "release_all" }
   | { type: "enter_edge"; edge: EdgeSide; norm_pos: number }

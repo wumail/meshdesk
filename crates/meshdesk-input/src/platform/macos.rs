@@ -107,10 +107,12 @@ const kCGMouseEventDeltaY: u32 = 5;
 const kCGKeyboardEventKeycode: u32 = 9;
 const kCGScrollWheelEventDeltaAxis1: u32 = 11;
 const kCGScrollWheelEventDeltaAxis2: u32 = 12;
+const kCGScrollWheelEventIsContinuous: u32 = 88;
 const kCGScrollWheelEventPointDeltaAxis1: u32 = 96;
 const kCGScrollWheelEventPointDeltaAxis2: u32 = 97;
 const kCGEventSourceUserData: u32 = 42;
 
+const kCGScrollEventUnitPixel: u32 = 0;
 const kCGScrollEventUnitLine: u32 = 1;
 const kCGEventSourceStateHIDSystemState: i32 = 1;
 const kCFStringEncodingUTF8: u32 = 0x0800_0100;
@@ -142,6 +144,7 @@ extern "C" {
     fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     fn CGEventCreate(source: *mut c_void) -> CGEventRef;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
@@ -157,11 +160,13 @@ extern "C" {
         mouse_cursor_position: CGPoint,
         mouse_button: u32,
     ) -> CGEventRef;
-    fn CGEventCreateScrollWheelEvent(
+    fn CGEventCreateScrollWheelEvent2(
         source: *mut c_void,
         units: u32,
         wheel_count: u32,
-        ...
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
     ) -> CGEventRef;
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGAssociateMouseAndMouseCursorPosition(connected: c_int) -> c_int;
@@ -871,36 +876,57 @@ unsafe extern "C" fn event_tap_callback(
             ptr::null_mut()
         }
         kCGEventScrollWheel => {
+            let is_continuous = unsafe {
+                CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous)
+            } != 0;
+            let pt_dy = unsafe {
+                CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1)
+            } as i32;
+            let pt_dx = unsafe {
+                CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2)
+            } as i32;
             let axis_dy =
                 unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) } as i32;
             let axis_dx =
                 unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2) } as i32;
-            let dy = if axis_dy != 0 {
-                axis_dy.clamp(-12, 12)
-            } else {
-                let pt = unsafe {
-                    CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1)
-                } as i32;
-                if pt == 0 {
-                    0
-                } else {
-                    (pt / 10).clamp(-6, 6)
+
+            // Canonical wire sign: dy > 0 scrolls up, dx > 0 scrolls right.
+            // macOS Axis2 is positive-left, so negate it on capture and restore on inject.
+            if is_continuous {
+                let dx = (-pt_dx).clamp(-600, 600);
+                let dy = pt_dy.clamp(-600, 600);
+                if dx != 0 || dy != 0 {
+                    state.emit(
+                        InputEvent::MouseScroll {
+                            dx,
+                            dy,
+                            pixel: true,
+                        },
+                        false,
+                    );
                 }
-            };
-            let dx = if axis_dx != 0 {
-                axis_dx.clamp(-12, 12)
-            } else {
-                let pt = unsafe {
-                    CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2)
-                } as i32;
-                if pt == 0 {
-                    0
-                } else {
-                    (pt / 10).clamp(-6, 6)
-                }
-            };
-            if dx != 0 || dy != 0 {
-                state.emit(InputEvent::MouseScroll { dx, dy }, false);
+            } else if axis_dy != 0 || axis_dx != 0 {
+                let dx = (-axis_dx).clamp(-24, 24);
+                let dy = axis_dy.clamp(-24, 24);
+                state.emit(
+                    InputEvent::MouseScroll {
+                        dx,
+                        dy,
+                        pixel: false,
+                    },
+                    false,
+                );
+            } else if pt_dy != 0 || pt_dx != 0 {
+                let dx = (-pt_dx).clamp(-600, 600);
+                let dy = pt_dy.clamp(-600, 600);
+                state.emit(
+                    InputEvent::MouseScroll {
+                        dx,
+                        dy,
+                        pixel: true,
+                    },
+                    false,
+                );
             }
             ptr::null_mut()
         }
@@ -1296,17 +1322,35 @@ impl InputInjector for MacInputInjector {
             InputEvent::MouseButton { button, down } => {
                 self.inject_button(*button, *down);
             }
-            InputEvent::MouseScroll { dx, dy } => unsafe {
-                let sy = (*dy * 3).clamp(-36, 36);
-                let sx = (*dx * 3).clamp(-36, 36);
-                let event = CGEventCreateScrollWheelEvent(
-                    self.source(),
-                    kCGScrollEventUnitLine,
-                    2,
-                    sy as c_int,
-                    sx as c_int,
-                );
-                Self::post(event);
+            InputEvent::MouseScroll { dx, dy, pixel } => unsafe {
+                let (units, sy, sx) = if *pixel {
+                    (
+                        kCGScrollEventUnitPixel,
+                        (*dy).clamp(-600, 600),
+                        dx.saturating_neg().clamp(-600, 600),
+                    )
+                } else {
+                    (
+                        kCGScrollEventUnitLine,
+                        (*dy).clamp(-36, 36),
+                        dx.saturating_neg().clamp(-36, 36),
+                    )
+                };
+                if sy != 0 || sx != 0 {
+                    let loc = self.active_cursor_point();
+                    let event = CGEventCreateScrollWheelEvent2(
+                        self.source(),
+                        units,
+                        2,
+                        sy,
+                        sx,
+                        0,
+                    );
+                    if !event.is_null() {
+                        CGEventSetLocation(event, loc);
+                        Self::post(event);
+                    }
+                }
             },
             InputEvent::Key { key, down, mods } => {
                 self.inject_key(*key, *down, *mods);
@@ -1374,5 +1418,49 @@ mod tests {
     #[test]
     fn foreground_lookup_is_safe() {
         let _ = foreground_app();
+    }
+
+    #[test]
+    fn scroll_wheel_event2_preserves_pixel_and_line_axes() {
+        unsafe {
+            let src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+            let pixel_ev =
+                CGEventCreateScrollWheelEvent2(src, kCGScrollEventUnitPixel, 2, -14, 6, 0);
+            assert!(!pixel_ev.is_null());
+            assert_eq!(
+                CGEventGetIntegerValueField(pixel_ev, kCGScrollWheelEventIsContinuous),
+                1
+            );
+            assert_eq!(
+                CGEventGetIntegerValueField(pixel_ev, kCGScrollWheelEventPointDeltaAxis1),
+                -14
+            );
+            assert_eq!(
+                CGEventGetIntegerValueField(pixel_ev, kCGScrollWheelEventPointDeltaAxis2),
+                6
+            );
+            CFRelease(pixel_ev as CFTypeRef);
+
+            let line_ev =
+                CGEventCreateScrollWheelEvent2(src, kCGScrollEventUnitLine, 2, -3, 2, 0);
+            assert!(!line_ev.is_null());
+            assert_eq!(
+                CGEventGetIntegerValueField(line_ev, kCGScrollWheelEventIsContinuous),
+                0
+            );
+            assert_eq!(
+                CGEventGetIntegerValueField(line_ev, kCGScrollWheelEventDeltaAxis1),
+                -3
+            );
+            assert_eq!(
+                CGEventGetIntegerValueField(line_ev, kCGScrollWheelEventDeltaAxis2),
+                2
+            );
+            CFRelease(line_ev as CFTypeRef);
+
+            if !src.is_null() {
+                CFRelease(src as CFTypeRef);
+            }
+        }
     }
 }

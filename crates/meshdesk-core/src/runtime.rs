@@ -2073,6 +2073,10 @@ enum InputEventWire {
         norm_pos: f32,
     },
     LeaveFocus,
+    MouseScrollPixel {
+        dx: i32,
+        dy: i32,
+    },
 }
 
 impl From<&InputEvent> for InputEventWire {
@@ -2084,7 +2088,16 @@ impl From<&InputEvent> for InputEventWire {
                 button: *button,
                 down: *down,
             },
-            InputEvent::MouseScroll { dx, dy } => Self::MouseScroll { dx: *dx, dy: *dy },
+            InputEvent::MouseScroll {
+                dx,
+                dy,
+                pixel: false,
+            } => Self::MouseScroll { dx: *dx, dy: *dy },
+            InputEvent::MouseScroll {
+                dx,
+                dy,
+                pixel: true,
+            } => Self::MouseScrollPixel { dx: *dx, dy: *dy },
             InputEvent::Key { key, down, mods } => Self::Key {
                 key: *key,
                 down: *down,
@@ -2106,7 +2119,16 @@ impl From<InputEventWire> for InputEvent {
             InputEventWire::MouseMoveRel { dx, dy } => Self::MouseMoveRel { dx, dy },
             InputEventWire::MouseMoveAbs { nx, ny } => Self::MouseMoveAbs { nx, ny },
             InputEventWire::MouseButton { button, down } => Self::MouseButton { button, down },
-            InputEventWire::MouseScroll { dx, dy } => Self::MouseScroll { dx, dy },
+            InputEventWire::MouseScroll { dx, dy } => Self::MouseScroll {
+                dx,
+                dy,
+                pixel: false,
+            },
+            InputEventWire::MouseScrollPixel { dx, dy } => Self::MouseScroll {
+                dx,
+                dy,
+                pixel: true,
+            },
             InputEventWire::Key { key, down, mods } => Self::Key { key, down, mods },
             InputEventWire::ReleaseAll => Self::ReleaseAll,
             InputEventWire::EnterEdge { edge, norm_pos } => Self::EnterEdge { edge, norm_pos },
@@ -4024,5 +4046,43 @@ mod runtime_udp_probe {
         peer.shutdown();
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn mouse_scroll_wire_is_backwards_compatible() {
+        // Legacy v0.1.14 JSON without `pixel` field must decode as pixel=false.
+        let legacy: InputEvent =
+            serde_json::from_str(r#"{"type":"mouse_scroll","dx":0,"dy":-2}"#).unwrap();
+        assert_eq!(
+            legacy,
+            InputEvent::MouseScroll {
+                dx: 0,
+                dy: -2,
+                pixel: false,
+            }
+        );
+        // Line scroll omits `pixel` on the wire so legacy nodes stay byte-identical.
+        let line_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!line_json.contains("pixel"), "line scroll json: {line_json}");
+
+        // Pixel scroll round-trips across both JSON and bincode UDP datagrams.
+        let px = InputEvent::MouseScroll {
+            dx: 7,
+            dy: -15,
+            pixel: true,
+        };
+        let px_json = serde_json::to_string(&px).unwrap();
+        assert!(px_json.contains(r#""pixel":true"#));
+        assert_eq!(serde_json::from_str::<InputEvent>(&px_json).unwrap(), px);
+
+        let dg = InputDatagram {
+            seq: 42,
+            source_node: "a".into(),
+            target_node: "b".into(),
+            event: px.clone(),
+        };
+        let encoded = encode_input_datagram(&dg).unwrap();
+        let decoded = decode_input_datagram(&encoded).unwrap();
+        assert_eq!(decoded.event, px);
     }
 }

@@ -293,13 +293,13 @@ impl KvmController {
                     self.push_outbound(target, InputEvent::MouseButton { button, down });
                 }
             }
-            InputEvent::MouseScroll { dx, dy } => {
+            InputEvent::MouseScroll { dx, dy, pixel } => {
                 if self.is_remote_focused() {
                     let dy = if self.scroll_invert { -dy } else { dy };
                     let dx = if self.scroll_invert { -dx } else { dx };
                     if dx != 0 || dy != 0 {
                         let target = self.router.focused_node_id().to_string();
-                        self.push_outbound(target, InputEvent::MouseScroll { dx, dy });
+                        self.push_outbound(target, InputEvent::MouseScroll { dx, dy, pixel });
                     }
                 }
             }
@@ -930,12 +930,41 @@ mod tests {
     fn controller_scroll_inversion_is_profile_driven() {
         let mut c = controller();
         assert!(c.focus_node("win"));
-        let out = c.handle_captured(CapturedInput::new(InputEvent::MouseScroll { dx: 0, dy: 3 }));
-        assert_eq!(out, vec![InputEvent::MouseScroll { dx: 0, dy: -3 }]);
+        let out = c.handle_captured(CapturedInput::new(InputEvent::MouseScroll {
+            dx: 0,
+            dy: 3,
+            pixel: false,
+        }));
+        assert_eq!(
+            out,
+            vec![InputEvent::MouseScroll {
+                dx: 0,
+                dy: -3,
+                pixel: false,
+            }]
+        );
+
+        let px_out = c.handle_captured(CapturedInput::new(InputEvent::MouseScroll {
+            dx: 5,
+            dy: -12,
+            pixel: true,
+        }));
+        assert_eq!(
+            px_out,
+            vec![InputEvent::MouseScroll {
+                dx: -5,
+                dy: 12,
+                pixel: true,
+            }]
+        );
 
         // Local focus never forwards input.
         assert!(c.focus_node("mac"));
-        let out = c.handle_captured(CapturedInput::new(InputEvent::MouseScroll { dx: 0, dy: 3 }));
+        let out = c.handle_captured(CapturedInput::new(InputEvent::MouseScroll {
+            dx: 0,
+            dy: 3,
+            pixel: false,
+        }));
         assert!(out.is_empty());
     }
 

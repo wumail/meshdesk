@@ -259,13 +259,26 @@ pub enum MouseButton {
     Forward,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
     MouseMoveRel { dx: i32, dy: i32 },
     MouseMoveAbs { nx: f32, ny: f32 },
     MouseButton { button: MouseButton, down: bool },
-    MouseScroll { dx: i32, dy: i32 },
+    MouseScroll {
+        dx: i32,
+        dy: i32,
+        /// When true, `dx`/`dy` are logical pixels from a continuous scroll
+        /// device (trackpad / Magic Trackpad / Magic Mouse / Precision Touchpad).
+        /// When false (default), `dx`/`dy` are discrete wheel ticks/lines.
+        /// Canonical sign: `dy > 0` = scroll up, `dx > 0` = scroll right.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pixel: bool,
+    },
     Key { key: LogicalKey, down: bool, mods: ModifierMask },
     ReleaseAll,
     EnterEdge { edge: EdgeSide, norm_pos: f32 },

@@ -608,7 +608,7 @@ static MeshNativeController *gController = nil;
     BOOL showHud = [st[@"showSwitchHud"] boolValue];
     BOOL autostart = [st[@"autostartEnabled"] boolValue];
     BOOL closeLight = [st[@"closeToLightweight"] boolValue];
-    NSString *version = st[@"version"] ?: @"0.1.14";
+    NSString *version = st[@"version"] ?: @"0.1.15";
     NSInteger onlineCount = [st[@"onlineCount"] integerValue];
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"MeshDesk"];
@@ -1329,7 +1329,7 @@ static MeshNativeController *gController = nil;
     self.miniVersionBtn.hoverBg = btnHover;
     self.miniVersionBtn.borderCol = btnBorder;
     self.miniVersionBtn.toolTip = @"检查应用更新";
-    self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"v0.1.14"
+    self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"v0.1.15"
                                                                           attributes:@{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: NSColor.secondaryLabelColor
@@ -1638,7 +1638,7 @@ static MeshNativeController *gController = nil;
         self.miniClipActionBtn.hidden = YES;
     }
 
-    NSString *ver = st[@"version"] ?: @"0.1.14";
+    NSString *ver = st[@"version"] ?: @"0.1.15";
     self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"v%@", ver]
                                                                           attributes:@{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightMedium],

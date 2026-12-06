@@ -805,6 +805,18 @@ pub(crate) fn coalesce_outbound_inputs(events: Vec<OutboundInput>) -> Vec<Outbou
                         *lny = *ny;
                         continue;
                     }
+                    (
+                        InputEvent::MouseScroll {
+                            dx: ref mut ldx,
+                            dy: ref mut ldy,
+                            pixel: lpx,
+                        },
+                        InputEvent::MouseScroll { dx, dy, pixel },
+                    ) if *lpx == *pixel => {
+                        *ldx = ldx.saturating_add(*dx);
+                        *ldy = ldy.saturating_add(*dy);
+                        continue;
+                    }
                     _ => {}
                 }
             }

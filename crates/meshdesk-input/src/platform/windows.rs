@@ -838,17 +838,67 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         }
         WM_MOUSEWHEEL => {
             let delta = (((ms.mouseData >> 16) & 0xFFFF) as u16 as i16) as i32;
-            let notches = delta / WHEEL_DELTA as i32;
-            if notches != 0 {
-                state.emit(InputEvent::MouseScroll { dx: 0, dy: notches }, false);
+            if delta != 0 {
+                let wd = WHEEL_DELTA as i32;
+                if delta % wd == 0 {
+                    state.emit(
+                        InputEvent::MouseScroll {
+                            dx: 0,
+                            dy: delta / wd,
+                            pixel: false,
+                        },
+                        false,
+                    );
+                } else {
+                    // Windows Precision Touchpad / high-res mouse wheel (sub-120 deltas).
+                    // 120 WHEEL_DELTA ≈ 30 logical pixels => 1 px ≈ 4 WHEEL_DELTA.
+                    let px = if delta > 0 {
+                        (delta + 2) / 4
+                    } else {
+                        (delta - 2) / 4
+                    };
+                    let dy = if px == 0 { delta.signum() } else { px };
+                    state.emit(
+                        InputEvent::MouseScroll {
+                            dx: 0,
+                            dy,
+                            pixel: true,
+                        },
+                        false,
+                    );
+                }
             }
             1
         }
         WM_MOUSEHWHEEL => {
             let delta = (((ms.mouseData >> 16) & 0xFFFF) as u16 as i16) as i32;
-            let notches = delta / WHEEL_DELTA as i32;
-            if notches != 0 {
-                state.emit(InputEvent::MouseScroll { dx: notches, dy: 0 }, false);
+            if delta != 0 {
+                let wd = WHEEL_DELTA as i32;
+                if delta % wd == 0 {
+                    state.emit(
+                        InputEvent::MouseScroll {
+                            dx: delta / wd,
+                            dy: 0,
+                            pixel: false,
+                        },
+                        false,
+                    );
+                } else {
+                    let px = if delta > 0 {
+                        (delta + 2) / 4
+                    } else {
+                        (delta - 2) / 4
+                    };
+                    let dx = if px == 0 { delta.signum() } else { px };
+                    state.emit(
+                        InputEvent::MouseScroll {
+                            dx,
+                            dy: 0,
+                            pixel: true,
+                        },
+                        false,
+                    );
+                }
             }
             1
         }
@@ -1058,16 +1108,28 @@ impl InputInjector for WindowsInputInjector {
                 }
                 Self::send_mouse(0, 0, data, flags)?;
             }
-            InputEvent::MouseScroll { dx, dy } => {
-                if *dy != 0 {
-                    let notches = (*dy).clamp(-12, 12);
-                    let data = (notches * WHEEL_DELTA as i32) as u32;
-                    Self::send_mouse(0, 0, data, MOUSEEVENTF_WHEEL)?;
-                }
-                if *dx != 0 {
-                    let notches = (*dx).clamp(-12, 12);
-                    let data = (notches * WHEEL_DELTA as i32) as u32;
-                    Self::send_mouse(0, 0, data, MOUSEEVENTF_HWHEEL)?;
+            InputEvent::MouseScroll { dx, dy, pixel } => {
+                if *pixel {
+                    let max_delta = 12 * WHEEL_DELTA as i32;
+                    if *dy != 0 {
+                        let data = dy.saturating_mul(4).clamp(-max_delta, max_delta) as u32;
+                        Self::send_mouse(0, 0, data, MOUSEEVENTF_WHEEL)?;
+                    }
+                    if *dx != 0 {
+                        let data = dx.saturating_mul(4).clamp(-max_delta, max_delta) as u32;
+                        Self::send_mouse(0, 0, data, MOUSEEVENTF_HWHEEL)?;
+                    }
+                } else {
+                    if *dy != 0 {
+                        let notches = (*dy).clamp(-12, 12);
+                        let data = (notches * WHEEL_DELTA as i32) as u32;
+                        Self::send_mouse(0, 0, data, MOUSEEVENTF_WHEEL)?;
+                    }
+                    if *dx != 0 {
+                        let notches = (*dx).clamp(-12, 12);
+                        let data = (notches * WHEEL_DELTA as i32) as u32;
+                        Self::send_mouse(0, 0, data, MOUSEEVENTF_HWHEEL)?;
+                    }
                 }
             }
             InputEvent::Key { key, down, mods } => {

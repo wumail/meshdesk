@@ -32,7 +32,11 @@ export function PairingModal({
       setJoinPort(String(initialPeer.control_port));
       if (!isTauri && snapshot?.active_pairing) setJoinCode(snapshot.active_pairing.code);
     }
-    if (!snapshot?.active_pairing) {
+    const expiresAt = snapshot?.active_pairing
+      ? new Date(snapshot.active_pairing.expires_at).getTime()
+      : 0;
+    const isExpired = !snapshot?.active_pairing || !Number.isFinite(expiresAt) || expiresAt <= Date.now();
+    if (isExpired) {
       setStarting(true);
       void execute(() => api.startPairing(), { silent: true }).finally(() => setStarting(false));
     }

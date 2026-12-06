@@ -380,8 +380,11 @@ static NSTextField *mesh_label(NSString *text, CGFloat size, NSFontWeight weight
 - (BOOL)canAcceptFileDrop {
     return self.online && !self.isLocal;
 }
+static BOOL gMiniDragActive = NO;
+
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if (![self canAcceptFileDrop]) return NSDragOperationNone;
+    gMiniDragActive = YES;
     self.dropHover = YES;
     [self refreshAppearance];
     return NSDragOperationCopy;
@@ -390,10 +393,17 @@ static NSTextField *mesh_label(NSString *text, CGFloat size, NSFontWeight weight
     return [self canAcceptFileDrop] ? NSDragOperationCopy : NSDragOperationNone;
 }
 - (void)draggingExited:(id<NSDraggingInfo>)sender {
+    gMiniDragActive = NO;
+    self.dropHover = NO;
+    [self refreshAppearance];
+}
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+    gMiniDragActive = NO;
     self.dropHover = NO;
     [self refreshAppearance];
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    gMiniDragActive = NO;
     self.dropHover = NO;
     [self refreshAppearance];
     if (![self canAcceptFileDrop]) return NO;
@@ -598,7 +608,7 @@ static MeshNativeController *gController = nil;
     BOOL showHud = [st[@"showSwitchHud"] boolValue];
     BOOL autostart = [st[@"autostartEnabled"] boolValue];
     BOOL closeLight = [st[@"closeToLightweight"] boolValue];
-    NSString *version = st[@"version"] ?: @"0.1.13";
+    NSString *version = st[@"version"] ?: @"0.1.14";
     NSInteger onlineCount = [st[@"onlineCount"] integerValue];
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"MeshDesk"];
@@ -1319,7 +1329,7 @@ static MeshNativeController *gController = nil;
     self.miniVersionBtn.hoverBg = btnHover;
     self.miniVersionBtn.borderCol = btnBorder;
     self.miniVersionBtn.toolTip = @"检查应用更新";
-    self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"v0.1.13"
+    self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"v0.1.14"
                                                                           attributes:@{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: NSColor.secondaryLabelColor
@@ -1628,7 +1638,7 @@ static MeshNativeController *gController = nil;
         self.miniClipActionBtn.hidden = YES;
     }
 
-    NSString *ver = st[@"version"] ?: @"0.1.13";
+    NSString *ver = st[@"version"] ?: @"0.1.14";
     self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"v%@", ver]
                                                                           attributes:@{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightMedium],
@@ -1690,6 +1700,7 @@ static MeshNativeController *gController = nil;
 }
 
 - (void)hideMiniPanel {
+    gMiniDragActive = NO;
     if (self.miniPanel.isVisible) {
         [self.miniPanel orderOut:nil];
         mesh_emit_action(@{ @"action": @"mini_closed" });
@@ -1730,7 +1741,7 @@ static MeshNativeController *gController = nil;
                        kvmEnabled ? @"KVM 运行中" : @"KVM 已暂停", rss];
     }
     [self rebuildTrayMenuFromState:st];
-    if (self.miniPanel.isVisible) {
+    if (self.miniPanel.isVisible && !gMiniDragActive) {
         [self refreshMiniFromState:st];
     }
 }

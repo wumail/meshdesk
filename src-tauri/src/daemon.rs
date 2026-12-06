@@ -110,6 +110,7 @@ struct DaemonCore {
     close_to_lightweight: AtomicBool,
     mini_pinned: AtomicBool,
     mini_visible: AtomicBool,
+    autostart_enabled: AtomicBool,
     edge_corner_deadzone_px: AtomicI32,
     show_switch_hud: AtomicBool,
     last_hud_state: Mutex<Option<(String, bool)>>,
@@ -171,7 +172,7 @@ impl DaemonCore {
     }
 
     fn focus_node(&self, node_id: &str) -> Result<(), String> {
-        self.runtime.focus_node(node_id).map_err(|e| e.to_string())?;
+        self.runtime.focus_node(node_id).map_err(|e| format!("{e:#}"))?;
         *self
             .last_explicit_focus_at
             .lock()
@@ -235,7 +236,7 @@ impl DaemonCore {
             lightweight_mode: self.runtime.is_lightweight_mode(),
             close_to_lightweight: self.close_to_lightweight.load(Ordering::Relaxed),
             mini_pinned: self.mini_pinned.load(Ordering::Relaxed),
-            autostart_enabled: is_autostart_enabled(),
+            autostart_enabled: self.autostart_enabled.load(Ordering::Relaxed),
             edge_corner_deadzone_px: self.edge_corner_deadzone_px.load(Ordering::Relaxed),
             show_switch_hud: self.show_switch_hud.load(Ordering::Relaxed),
             receive_dir: self.runtime.receive_dir().to_string_lossy().to_string(),
@@ -417,12 +418,13 @@ fn build_native_ui_state(snapshot: &MeshStateSnapshot, core: &DaemonCore) -> Nat
         .map(|n| n.clipboard_mode)
         .unwrap_or(ClipboardSyncMode::Bidirectional);
 
+    let autostart = core.autostart_enabled.load(Ordering::Relaxed);
     let mut sig_parts = vec![
         format!("k={}", snapshot.kvm_enabled),
         format!("f={}", snapshot.focused_node_id),
         format!("c={}", clip_mode_str(local_clip)),
         format!("h={}", core.show_switch_hud.load(Ordering::Relaxed)),
-        format!("a={}", is_autostart_enabled()),
+        format!("a={autostart}"),
         format!("l={}", core.close_to_lightweight.load(Ordering::Relaxed)),
     ];
 
@@ -493,7 +495,7 @@ fn build_native_ui_state(snapshot: &MeshStateSnapshot, core: &DaemonCore) -> Nat
         process_rss_mb: current_process_rss_mb(),
         local_clip_mode: clip_mode_str(local_clip).to_string(),
         show_switch_hud: core.show_switch_hud.load(Ordering::Relaxed),
-        autostart_enabled: is_autostart_enabled(),
+        autostart_enabled: autostart,
         close_to_lightweight: core.close_to_lightweight.load(Ordering::Relaxed),
         mini_pinned: core.mini_pinned.load(Ordering::Relaxed),
         version: APP_VERSION.to_string(),
@@ -523,9 +525,9 @@ fn is_autostart_enabled() -> bool {
 fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     let al = build_auto_launch().ok_or_else(|| "auto-launch unavailable".to_string())?;
     if enabled {
-        al.enable().map_err(|e| e.to_string())?;
+        al.enable().map_err(|e| format!("{e:#}"))?;
     } else {
-        al.disable().map_err(|e| e.to_string())?;
+        al.disable().map_err(|e| format!("{e:#}"))?;
     }
     Ok(al.is_enabled().unwrap_or(enabled))
 }
@@ -556,7 +558,7 @@ fn reveal_path_macos(target: PathBuf) -> Result<(), String> {
         Command::new("open")
             .args(["-R", &target.to_string_lossy()])
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
     } else {
         let dir = if target.exists() {
             target
@@ -569,7 +571,7 @@ fn reveal_path_macos(target: PathBuf) -> Result<(), String> {
         Command::new("open")
             .arg(dir)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
     }
     Ok(())
 }
@@ -655,7 +657,20 @@ async fn handle_ipc_client(stream: TcpStream, core: Arc<DaemonCore>) {
         return;
     }
 
-    // RPC role
+    // RPC role — full-duplex concurrent dispatch so slow RPCs (`join_peer`,
+    // `send_files`, `run_custom_task`) never block fast RPCs (`pty_write`, `focus_node`, `panic`).
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<RpcResponse>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(resp) = resp_rx.recv().await {
+            if let Ok(mut out) = serde_json::to_string(&resp) {
+                out.push('\n');
+                if write_half.write_all(out.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
     let mut line = String::new();
     loop {
         line.clear();
@@ -666,28 +681,29 @@ async fn handle_ipc_client(stream: TcpStream, core: Arc<DaemonCore>) {
         let Ok(req) = serde_json::from_str::<RpcRequest>(line.trim()) else {
             continue;
         };
-        let id = req.id;
-        let resp = match dispatch_rpc(&core, &req.method, req.params).await {
-            Ok(val) => RpcResponse {
-                id,
-                ok: true,
-                result: Some(val),
-                error: None,
-            },
-            Err(msg) => RpcResponse {
-                id,
-                ok: false,
-                result: None,
-                error: Some(msg),
-            },
-        };
-        if let Ok(mut out) = serde_json::to_string(&resp) {
-            out.push('\n');
-            if write_half.write_all(out.as_bytes()).await.is_err() {
-                break;
-            }
-        }
+        let core_req = core.clone();
+        let tx_req = resp_tx.clone();
+        tokio::spawn(async move {
+            let id = req.id;
+            let resp = match dispatch_rpc(&core_req, &req.method, req.params).await {
+                Ok(val) => RpcResponse {
+                    id,
+                    ok: true,
+                    result: Some(val),
+                    error: None,
+                },
+                Err(msg) => RpcResponse {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some(msg),
+                },
+            };
+            let _ = tx_req.send(resp);
+        });
     }
+    drop(resp_tx);
+    let _ = writer_task.await;
 }
 
 async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Result<Value, String> {
@@ -711,8 +727,8 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
             core.return_kvm_to_local();
             Ok(Value::Null)
         }
-        "get_mesh_state" => serde_json::to_value(core.runtime.state_snapshot()).map_err(|e| e.to_string()),
-        "start_pairing" => serde_json::to_value(core.runtime.start_pairing()).map_err(|e| e.to_string()),
+        "get_mesh_state" => serde_json::to_value(core.runtime.state_snapshot()).map_err(|e| format!("{e:#}")),
+        "start_pairing" => serde_json::to_value(core.runtime.start_pairing()).map_err(|e| format!("{e:#}")),
         "join_peer" => {
             let addr = get_str("addr")?;
             let control_port = params
@@ -724,13 +740,13 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
                 .runtime
                 .join_peer(addr, control_port, pairing_code)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             core.sync_controller_config();
-            serde_json::to_value(node).map_err(|e| e.to_string())
+            serde_json::to_value(node).map_err(|e| format!("{e:#}"))
         }
         "remove_peer" => {
             let node_id = get_str("nodeId")?;
-            core.runtime.remove_peer(&node_id).map_err(|e| e.to_string())?;
+            core.runtime.remove_peer(&node_id).map_err(|e| format!("{e:#}"))?;
             core.sync_controller_config();
             Ok(Value::Null)
         }
@@ -739,20 +755,20 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
             let isolated = get_bool("isolated")?;
             core.runtime
                 .set_node_isolation(&node_id, isolated)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             Ok(Value::Null)
         }
         "update_topology" => {
             let topology: TopologyConfig = serde_json::from_value(
                 params.get("topology").cloned().unwrap_or(Value::Null),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
             let saved = core
                 .runtime
                 .update_topology(topology)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             let _ = core.controller(|c| c.set_topology(saved.clone()));
-            serde_json::to_value(saved).map_err(|e| e.to_string())
+            serde_json::to_value(saved).map_err(|e| format!("{e:#}"))
         }
         "focus_node" => {
             let node_id = get_str("nodeId")?;
@@ -775,30 +791,30 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
             let invert = get_bool("invert")?;
             core.runtime
                 .set_node_scroll_invert(&node_id, invert)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             Ok(Value::Null)
         }
         "get_keymap_config" => {
-            serde_json::to_value(core.runtime.get_keymap_config()).map_err(|e| e.to_string())
+            serde_json::to_value(core.runtime.get_keymap_config()).map_err(|e| format!("{e:#}"))
         }
         "save_keymap_config" => {
             let config: RemapMatrixConfig =
                 serde_json::from_value(params.get("config").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:#}"))?;
             let saved = core
                 .runtime
                 .save_keymap_config(config)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             let _ = core.controller(|c| c.set_matrix_config(saved.clone()));
-            serde_json::to_value(saved).map_err(|e| e.to_string())
+            serde_json::to_value(saved).map_err(|e| format!("{e:#}"))
         }
         "test_key_remap" => {
             let source_os: OsKind =
                 serde_json::from_value(params.get("sourceOs").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:#}"))?;
             let target_os: OsKind =
                 serde_json::from_value(params.get("targetOs").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:#}"))?;
             let target_node_id: Option<NodeId> = params
                 .get("targetNodeId")
                 .and_then(|v| v.as_str())
@@ -809,7 +825,7 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
                 .map(ToString::to_string);
             let chord: KeyChord =
                 serde_json::from_value(params.get("chord").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:#}"))?;
             let engine = RemapEngine::new(core.runtime.get_keymap_config());
             let res = engine.test_chord_for_node(
                 source_os,
@@ -819,16 +835,16 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
                 chord.mods,
                 foreground_app.as_deref(),
             );
-            serde_json::to_value(res).map_err(|e| e.to_string())
+            serde_json::to_value(res).map_err(|e| format!("{e:#}"))
         }
         "set_clipboard_mode" => {
             let node_id = get_str("nodeId")?;
             let mode: ClipboardSyncMode =
                 serde_json::from_value(params.get("mode").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:#}"))?;
             core.runtime
                 .set_clipboard_mode(&node_id, mode)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             core.push_native_state();
             Ok(Value::Null)
         }
@@ -837,24 +853,24 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
             let item = core
                 .runtime
                 .push_clipboard_text(text)
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(item).map_err(|e| e.to_string())
+                .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(item).map_err(|e| format!("{e:#}"))
         }
         "send_files" => {
             let target_nodes: Vec<NodeId> = serde_json::from_value(
                 params.get("targetNodes").cloned().unwrap_or(Value::Null),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
             let file_paths: Vec<String> = serde_json::from_value(
                 params.get("filePaths").cloned().unwrap_or(Value::Null),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
             let records = core
                 .runtime
                 .send_files(target_nodes, file_paths)
                 .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(records).map_err(|e| e.to_string())
+                .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(records).map_err(|e| format!("{e:#}"))
         }
         "pty_open" => {
             let node_id = get_str("nodeId")?;
@@ -868,15 +884,15 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
                 .runtime
                 .pty_open(node_id, title, cols, rows)
                 .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(info).map_err(|e| e.to_string())
+                .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(info).map_err(|e| format!("{e:#}"))
         }
         "pty_write" => {
             let session_id = get_str("sessionId")?;
             let data_base64 = get_str("dataBase64")?;
             core.runtime
                 .pty_write(session_id, data_base64)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             Ok(Value::Null)
         }
         "pty_resize" => {
@@ -885,31 +901,31 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
             let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
             core.runtime
                 .pty_resize(session_id, cols, rows)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             Ok(Value::Null)
         }
         "pty_close" => {
             let session_id = get_str("sessionId")?;
             core.runtime
                 .pty_close(session_id)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             Ok(Value::Null)
         }
         "save_custom_task" => {
             let spec: CustomTaskSpec =
                 serde_json::from_value(params.get("spec").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e:#}"))?;
             let saved = core
                 .runtime
                 .save_custom_task(spec)
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(saved).map_err(|e| e.to_string())
+                .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(saved).map_err(|e| format!("{e:#}"))
         }
         "delete_custom_task" => {
             let task_id = get_str("taskId")?;
             core.runtime
                 .delete_custom_task(task_id)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             Ok(Value::Null)
         }
         "run_custom_task" => {
@@ -918,8 +934,8 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
                 .runtime
                 .run_custom_task(task_id)
                 .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(status).map_err(|e| e.to_string())
+                .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(status).map_err(|e| format!("{e:#}"))
         }
         "stop_custom_task" => {
             let task_id = get_str("taskId")?;
@@ -927,8 +943,8 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
                 .runtime
                 .stop_custom_task(task_id)
                 .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(status).map_err(|e| e.to_string())
+                .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(status).map_err(|e| format!("{e:#}"))
         }
         "get_audit_events" => {
             let node_id = params
@@ -941,13 +957,13 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             let limit = params
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
             let events = core.runtime.get_audit_events(node_id, source, limit);
-            serde_json::to_value(events).map_err(|e| e.to_string())
+            serde_json::to_value(events).map_err(|e| format!("{e:#}"))
         }
         "clear_audit_events" => {
             core.runtime.clear_audit_events();
@@ -959,11 +975,11 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
             core.runtime
                 .toggle_node_sshd(node_id, enable)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             Ok(Value::Null)
         }
         "get_runtime_stats" => {
-            serde_json::to_value(core.build_runtime_stats()).map_err(|e| e.to_string())
+            serde_json::to_value(core.build_runtime_stats()).map_err(|e| format!("{e:#}"))
         }
         "set_close_to_lightweight" => {
             let enabled = get_bool("enabled")?;
@@ -975,6 +991,7 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
         "set_autostart_enabled" => {
             let enabled = get_bool("enabled")?;
             let actual = set_autostart_enabled(enabled)?;
+            core.autostart_enabled.store(actual, Ordering::Relaxed);
             core.push_native_state();
             Ok(json!(actual))
         }
@@ -1002,7 +1019,7 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
             let saved = core
                 .runtime
                 .set_desktop_preferences(prefs)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{e:#}"))?;
             core.close_to_lightweight
                 .store(saved.close_to_lightweight, Ordering::Relaxed);
             core.mini_pinned.store(saved.mini_pinned, Ordering::Relaxed);
@@ -1012,7 +1029,7 @@ async fn dispatch_rpc(core: &Arc<DaemonCore>, method: &str, params: Value) -> Re
                 .store(saved.show_switch_hud, Ordering::Relaxed);
             let _ = core.controller(|c| c.set_corner_deadzone_px(saved.edge_corner_deadzone_px));
             core.push_native_state();
-            serde_json::to_value(core.build_runtime_stats()).map_err(|e| e.to_string())
+            serde_json::to_value(core.build_runtime_stats()).map_err(|e| format!("{e:#}"))
         }
         "open_main_window" => {
             let view = params
@@ -1218,6 +1235,7 @@ async fn run_native_action_loop(
                 if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
                     match set_autostart_enabled(en) {
                         Ok(saved) => {
+                            core.autostart_enabled.store(saved, Ordering::Relaxed);
                             macos_bridge::toast(
                                 if saved {
                                     "已开启开机静默自启（后台轻量）"
@@ -1618,6 +1636,7 @@ pub fn run_macos_daemon(start_lightweight: bool) {
             close_to_lightweight: AtomicBool::new(prefs.close_to_lightweight),
             mini_pinned: AtomicBool::new(prefs.mini_pinned),
             mini_visible: AtomicBool::new(false),
+            autostart_enabled: AtomicBool::new(is_autostart_enabled()),
             edge_corner_deadzone_px: AtomicI32::new(prefs.edge_corner_deadzone_px),
             show_switch_hud: AtomicBool::new(prefs.show_switch_hud),
             last_hud_state: Mutex::new(Some((

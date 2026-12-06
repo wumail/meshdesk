@@ -259,9 +259,9 @@ impl ClipboardManager {
         true
     }
 
-    /// Most recent items, oldest first, capped at 50.
+    /// Most recent items, newest first, capped at 50.
     pub fn history(&self) -> Vec<ClipboardItem> {
-        self.lock().history.iter().cloned().collect()
+        self.lock().history.iter().rev().cloned().collect()
     }
 
     pub fn lamport(&self) -> u64 {
@@ -632,7 +632,10 @@ mod tests {
         };
         assert!(manager.apply_remote(remote));
         assert_eq!(manager.lamport(), 10);
-        assert_eq!(manager.history().len(), 2);
+        let hist = manager.history();
+        assert_eq!(hist.len(), 2);
+        // Newest item must be first so Mini/UI previews always display the latest clipboard entry.
+        assert_eq!(hist[0].id, "remote-1");
         manager.shutdown();
     }
 

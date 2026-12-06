@@ -9,12 +9,15 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use meshdesk_proto::{AuditEvent, AuditSeverity, AuditSource, NodeId};
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 const AUDIT_LIMIT: usize = 500;
+const SUMMARY_MAX_CHARS: usize = 240;
+const DETAIL_MAX_CHARS: usize = 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Recent SSH/sshd state used by telemetry and audit summaries.
@@ -51,8 +54,20 @@ impl AuditStore {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Insert an event, ignoring duplicate ids and trimming the oldest events.
-    pub fn add(&self, event: AuditEvent) {
+    /// Insert an event, ignoring duplicate ids and noisy self-probe PowerShell
+    /// module logs, clamping oversized strings, and trimming the oldest events.
+    pub fn add(&self, mut event: AuditEvent) {
+        if event.source == AuditSource::PowerShell
+            && (is_noisy_powershell_event(&event.command_or_summary)
+                || event
+                    .detail
+                    .as_deref()
+                    .is_some_and(is_noisy_powershell_event))
+        {
+            return;
+        }
+        event.command_or_summary = truncate(&event.command_or_summary, SUMMARY_MAX_CHARS);
+        event.detail = event.detail.map(|d| truncate(&d, DETAIL_MAX_CHARS));
         let mut events = self.lock();
         if events.iter().any(|existing| existing.id == event.id) {
             return;
@@ -156,6 +171,9 @@ async fn run_command(program: &str, args: &[&str]) -> Option<CommandOutput> {
 
 #[cfg(target_os = "windows")]
 async fn run_powershell(script: &str) -> Option<CommandOutput> {
+    let utf8_script = format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {script}"
+    );
     run_command(
         "powershell",
         &[
@@ -164,7 +182,7 @@ async fn run_powershell(script: &str) -> Option<CommandOutput> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            script,
+            &utf8_script,
         ],
     )
     .await
@@ -214,17 +232,25 @@ pub async fn detect_platform_state() -> PlatformAuditState {
     }
     #[cfg(target_os = "windows")]
     {
-        let sshd = run_powershell("(Get-Service sshd -ErrorAction SilentlyContinue).Status").await;
-        let sshd_running = sshd.map(|output| output.stdout.trim().eq_ignore_ascii_case("Running"));
-        let sessions = run_powershell(
-            "@(Get-NetTCPConnection -LocalPort 22 -State Established -ErrorAction SilentlyContinue).Count",
+        let combined = run_powershell(
+            "$s = (Get-Service sshd -ErrorAction SilentlyContinue).Status; $c = @(Get-NetTCPConnection -LocalPort 22 -State Established -ErrorAction SilentlyContinue).Count; Write-Output \"$s|$c\"",
         )
-        .await
-        .and_then(|output| output.stdout.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-        PlatformAuditState {
-            sshd_running,
-            active_ssh_sessions: sessions,
+        .await;
+        if let Some(output) = combined.filter(|o| o.success) {
+            let line = output.stdout.trim();
+            let (status_part, count_part) = line.split_once('|').unwrap_or((line, "0"));
+            let sshd_running = if status_part.trim().is_empty() {
+                None
+            } else {
+                Some(status_part.trim().eq_ignore_ascii_case("Running"))
+            };
+            let active_ssh_sessions = count_part.trim().parse::<u32>().unwrap_or(0);
+            PlatformAuditState {
+                sshd_running,
+                active_ssh_sessions,
+            }
+        } else {
+            PlatformAuditState::default()
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -332,7 +358,7 @@ fn parse_log_lines(
         .filter(|line| !line.starts_with("Timestamp"))
         .take(25)
         .map(|line| {
-            let summary = truncate(line, 240);
+            let summary = truncate(line, SUMMARY_MAX_CHARS);
             make_event(
                 node_id,
                 node_name,
@@ -340,12 +366,32 @@ fn parse_log_lines(
                 AuditSeverity::Info,
                 "os-watcher",
                 summary,
-                Some(line.to_string()),
+                Some(truncate(line, DETAIL_MAX_CHARS)),
                 None,
                 None,
             )
         })
         .collect()
+}
+
+/// Returns true when a PowerShell 4104 scriptblock log is MeshDesk's own
+/// watcher/probe or Windows internal CDXML cmdlet boilerplate rather than user activity.
+pub fn is_noisy_powershell_event(message: &str) -> bool {
+    const NOISE_PATTERNS: &[&str] = &[
+        "__cmdletization_",
+        "ObjectModelWrapper",
+        "Export-ModuleMember",
+        "MSFT_Net",
+        "Get-WinEvent -FilterHashtable",
+        "OpenSSH/Operational",
+        "Microsoft-Windows-PowerShell/Operational",
+        "Get-NetTCPConnection -LocalPort 22",
+        "Get-Service sshd",
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]",
+        "gwmi win32_process",
+        "$global:?",
+    ];
+    NOISE_PATTERNS.iter().any(|needle| message.contains(needle))
 }
 
 #[cfg(target_os = "windows")]
@@ -358,25 +404,28 @@ fn parse_pipe_events(
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .take(25)
-        .map(|line| {
+        .filter_map(|line| {
             let (timestamp, message) = line.split_once('|').unwrap_or(("", line));
+            if source == AuditSource::PowerShell && is_noisy_powershell_event(message) {
+                return None;
+            }
             let mut event = make_event(
                 node_id,
                 node_name,
                 source,
                 AuditSeverity::Info,
                 "os-watcher",
-                truncate(message, 240),
-                Some(message.to_string()),
+                truncate(message, SUMMARY_MAX_CHARS),
+                Some(truncate(message, DETAIL_MAX_CHARS)),
                 None,
                 None,
             );
             if !timestamp.is_empty() {
                 event.timestamp = timestamp.to_string();
             }
-            event
+            Some(event)
         })
+        .take(25)
         .collect()
 }
 
@@ -392,10 +441,12 @@ fn truncate(text: &str, max: usize) -> String {
 
 /// Spawn the background platform watcher.  New events are added to `store` and
 /// passed to `emit` (which broadcasts them to peers and UI subscribers).
+/// Skips OS log subprocess polling while `lightweight` is enabled.
 pub fn spawn_watcher<F>(
     store: Arc<AuditStore>,
     node_id: String,
     node_name: String,
+    lightweight: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
     emit: F,
 ) -> tokio::task::JoinHandle<()>
@@ -404,7 +455,7 @@ where
 {
     tokio::spawn(async move {
         let mut seen: HashSet<String> = HashSet::new();
-        let mut interval = tokio::time::interval(Duration::from_secs(20));
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await; // consume the immediate tick
         loop {
             tokio::select! {
@@ -414,6 +465,9 @@ where
                     }
                 }
                 _ = interval.tick() => {
+                    if lightweight.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let events = collect_recent_events(&node_id, &node_name).await;
                     for event in events {
                         let key = format!("{}|{}", event.timestamp, event.command_or_summary);
@@ -571,5 +625,38 @@ mod tests {
         let text = "é".repeat(300);
         let shortened = truncate(&text, 10);
         assert_eq!(shortened.chars().count(), 11);
+    }
+
+    #[test]
+    fn filters_noisy_powershell_self_probes_and_clamps_detail() {
+        let store = AuditStore::new(10);
+        store.add(make_event(
+            "win",
+            "WinPC",
+            AuditSource::PowerShell,
+            AuditSeverity::Info,
+            "os-watcher",
+            "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-PowerShell/Operational'}",
+            Some("__cmdletization_BindCommonParameters MSFT_NetUDPEndpoint".into()),
+            None,
+            None,
+        ));
+        assert!(store.is_empty(), "noisy PowerShell self-probe must be dropped");
+
+        let huge_detail = "x".repeat(5000);
+        store.add(make_event(
+            "win",
+            "WinPC",
+            AuditSource::PowerShell,
+            AuditSeverity::Info,
+            "os-watcher",
+            "git status",
+            Some(huge_detail),
+            None,
+            None,
+        ));
+        let items = store.query(None, None, None);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].detail.as_ref().unwrap().chars().count() <= DETAIL_MAX_CHARS + 1);
     }
 }

@@ -294,6 +294,48 @@ impl PtyManager {
         should_close
     }
 
+    /// Remove a remote-session registration only when it is hosted on `peer`.
+    pub fn close_remote_session(&self, session_id: &str, peer: &str) -> bool {
+        let mut guard = self.lock();
+        let matches_peer = matches!(
+            guard.get(session_id),
+            Some(SessionBacking::Remote { peer: p, .. }) if p == peer
+        );
+        if matches_peer {
+            guard.remove(session_id);
+        }
+        matches_peer
+    }
+
+    /// Clean up all sessions associated with a disconnected `peer`: kills local
+    /// shells owned by `peer` and removes remote session tabs hosted on `peer`.
+    /// Returns session IDs of removed remote tabs so UI can emit exit events.
+    pub fn close_all_for_peer(&self, peer: &str) -> Vec<String> {
+        let mut local_ids = Vec::new();
+        let mut remote_ids = Vec::new();
+        {
+            let guard = self.lock();
+            for (id, backing) in guard.iter() {
+                match backing {
+                    SessionBacking::Local(session) if session.owner.as_deref() == Some(peer) => {
+                        local_ids.push(id.clone());
+                    }
+                    SessionBacking::Remote { peer: p, .. } if p == peer => {
+                        remote_ids.push(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for id in local_ids {
+            self.close(&id);
+        }
+        for id in &remote_ids {
+            self.close(id);
+        }
+        remote_ids
+    }
+
     pub fn shutdown(&self) {
         let sessions: Vec<String> = self.lock().keys().cloned().collect();
         for session_id in sessions {

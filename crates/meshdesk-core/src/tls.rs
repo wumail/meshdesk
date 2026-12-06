@@ -9,8 +9,10 @@ use anyhow::{Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, Error as TlsError, ServerConfig, SignatureScheme,
+    ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError, ServerConfig,
+    SignatureScheme,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -81,6 +83,11 @@ impl TlsIdentity {
             .with_context(|| format!("write certificate {}", cert_path.display()))?;
         fs::write(&key_path, &key_der)
             .with_context(|| format!("write private key {}", key_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        }
         Ok(Self {
             cert_der,
             key_der,
@@ -96,45 +103,107 @@ impl TlsIdentity {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
     }
 
-    /// Build the rustls server configuration used by the control listener.
+    /// Build the rustls server configuration enforcing mutual TLS (mTLS).
+    ///
+    /// Every connecting peer must present a client certificate and prove
+    /// possession of its private key via the TLS handshake signature.  Trust
+    /// pinning (checking the cryptographically verified SHA-256 fingerprint
+    /// against `trusted_peers`, or pinning it after 6-digit pairing-code
+    /// validation) is enforced immediately after TLS accept in `handle_inbound`.
+    #[allow(deprecated)]
     pub fn server_config(&self) -> Result<Arc<ServerConfig>> {
         init_crypto_provider();
+        let client_verifier = Arc::new(MutualTlsClientVerifier {
+            supported: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        });
         let config = ServerConfig::builder()
-            .with_no_client_auth()
+            .with_client_cert_verifier(client_verifier)
             .with_single_cert(self.cert_chain(), self.private_key())
-            .context("build rustls server config")?;
+            .context("build rustls mTLS server config")?;
         Ok(Arc::new(config))
     }
 
-    /// Build a client configuration that only accepts certificates whose
-    /// fingerprint is in `allowed`.  `allow_any` is used for the initial
-    /// pairing connection; the accepting node still validates the pairing code.
+    /// Build an mTLS client configuration that always presents our local client
+    /// certificate and only accepts servers whose fingerprint is in `allowed`
+    /// (unless `allow_any` is true for initial pairing).
     #[allow(deprecated)]
     pub fn client_config(
         &self,
         allowed: impl IntoIterator<Item = String>,
         allow_any: bool,
-    ) -> Arc<ClientConfig> {
+    ) -> Result<Arc<ClientConfig>> {
         init_crypto_provider();
         let verifier = Arc::new(PinnedCertVerifier {
             allowed: allowed.into_iter().collect(),
             allow_any,
             supported: rustls::crypto::ring::default_provider().signature_verification_algorithms,
         });
-        Arc::new(
-            ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth(),
-        )
+        let config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(self.cert_chain(), self.private_key())
+            .context("build rustls mTLS client config")?;
+        Ok(Arc::new(config))
     }
 
-    /// Convenience helper used when opening a normal pinned connection.
+    /// Convenience helper used when opening a normal pinned mTLS connection.
     pub fn pinned_client_config(
         &self,
         trusted_fingerprints: impl IntoIterator<Item = String>,
-    ) -> Arc<ClientConfig> {
+    ) -> Result<Arc<ClientConfig>> {
         self.client_config(trusted_fingerprints, false)
+    }
+}
+
+/// Mandatory mTLS client certificate verifier for self-signed MeshDesk peers.
+/// Verifies cryptographic proof-of-possession (TLS handshake signature) while
+/// delegating peer-list trust pinning to the application handshake layer.
+#[derive(Debug)]
+struct MutualTlsClientVerifier {
+    supported: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl ClientCertVerifier for MutualTlsClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        if end_entity.as_ref().is_empty() {
+            return Err(TlsError::General("empty client certificate".into()));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
     }
 }
 
@@ -212,7 +281,9 @@ mod tests {
         assert_eq!(first.cert_der, second.cert_der);
         assert_eq!(first.fingerprint.len(), 64);
         assert!(first.server_config().is_ok());
-        let client = first.client_config([first.fingerprint.clone()], false);
+        let client = first
+            .client_config([first.fingerprint.clone()], false)
+            .expect("client config");
         assert_eq!(client.alpn_protocols.len(), 0);
         let _ = fs::remove_dir_all(dir);
     }

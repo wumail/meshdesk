@@ -163,7 +163,7 @@ impl DesktopState {
 }
 
 fn err(error: impl std::fmt::Display) -> String {
-    error.to_string()
+    format!("{error:#}")
 }
 
 fn init_tracing() {

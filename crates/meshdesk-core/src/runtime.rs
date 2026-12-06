@@ -97,11 +97,13 @@ pub enum MeshRuntimeEvent {
 struct ActivePairing {
     info: PairingSessionInfo,
     expires_at: chrono::DateTime<Utc>,
+    failed_attempts: u8,
 }
 
 struct PeerConn {
     info: NodeInfo,
     addr: String,
+    peer_ip: Option<IpAddr>,
     fingerprint: String,
     tx: Option<mpsc::UnboundedSender<MeshWireMessage>>,
     high_tx: Option<mpsc::UnboundedSender<MeshWireMessage>>,
@@ -145,7 +147,7 @@ struct RuntimeInner {
     local_scroll_invert: AtomicBool,
     local_clipboard_mode: Mutex<ClipboardSyncMode>,
     local_ssh: AtomicBool,
-    lightweight_mode: AtomicBool,
+    lightweight_mode: Arc<AtomicBool>,
     pending_acks: Mutex<HashMap<String, mpsc::UnboundedSender<MeshWireMessage>>>,
     pending_tasks: Mutex<HashMap<String, oneshot::Sender<TaskReply>>>,
     seq: AtomicU64,
@@ -260,7 +262,8 @@ impl MeshRuntime {
                         is_elevated: false,
                         has_accessibility: false,
                     },
-                    addr: peer.addr,
+                    addr: peer.addr.clone(),
+                    peer_ip: peer.addr.parse::<IpAddr>().ok(),
                     fingerprint: peer.cert_fingerprint,
                     tx: None,
                     high_tx: None,
@@ -269,6 +272,7 @@ impl MeshRuntime {
             );
         }
 
+        let initial_local_clip_mode = config.clipboard_mode(&node_id);
         let inner = Arc::new(RuntimeInner {
             config,
             identity,
@@ -298,9 +302,9 @@ impl MeshRuntime {
             local_displays: Mutex::new(Vec::new()),
             local_flags: Mutex::new((false, false)),
             local_scroll_invert: AtomicBool::new(false),
-            local_clipboard_mode: Mutex::new(ClipboardSyncMode::Bidirectional),
+            local_clipboard_mode: Mutex::new(initial_local_clip_mode),
             local_ssh: AtomicBool::new(false),
-            lightweight_mode: AtomicBool::new(false),
+            lightweight_mode: Arc::new(AtomicBool::new(false)),
             pending_acks: Mutex::new(HashMap::new()),
             pending_tasks: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
@@ -467,6 +471,7 @@ impl MeshRuntime {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(ActivePairing {
             info: info.clone(),
             expires_at,
+            failed_attempts: 0,
         });
         self.inner.emit_state();
         info
@@ -485,17 +490,19 @@ impl MeshRuntime {
             .into_iter()
             .map(|peer| peer.cert_fingerprint)
             .collect();
-        // Pairing accepts an unknown certificate; the accepting node validates
-        // the six-digit code before pinning us.
-        let client_config = self.inner.identity.client_config(allowed, true);
+        // Pairing accepts an unknown server certificate while presenting our own
+        // mTLS client certificate; the accepting node validates the 6-digit code
+        // and cryptographically verifies our client certificate before pinning.
+        let client_config = self.inner.identity.client_config(allowed, true)?;
         let tcp = tokio::time::timeout(
             StdDuration::from_secs(10),
             TcpStream::connect((addr.as_str(), control_port)),
         )
         .await
         .context("connect to peer timed out")?
-        .with_context(|| format!("connect to {addr}:{control_port}"))?;
+        .map_err(|err| format_peer_connect_error(&addr, control_port, err))?;
         tcp.set_nodelay(true).ok();
+        let peer_ip = tcp.peer_addr().ok().map(|a| a.ip());
 
         let server_name = ServerName::try_from(addr.clone())
             .map_err(|_| anyhow!("invalid peer address {addr}"))?;
@@ -572,6 +579,7 @@ impl MeshRuntime {
             conn_id.clone(),
             fingerprint,
             addr.clone(),
+            peer_ip,
         );
         self.inner.send_topology_sync(&tx);
         let inner_writer = self.inner.clone();
@@ -805,11 +813,16 @@ impl MeshRuntime {
         }
         let mut results = Vec::new();
         for path in file_paths {
-            let (filename, bytes, sha) = TransferManager::read_file(&path)?;
+            let path_for_hash = path.clone();
+            let (filename, total_bytes, sha) = tokio::task::spawn_blocking(move || {
+                TransferManager::inspect_file_streaming(&path_for_hash)
+            })
+            .await
+            .context("file hash task cancelled")??;
             for target in &target_nodes {
                 let mut record = TransferManager::sender_record(
                     &filename,
-                    bytes.len() as u64,
+                    total_bytes,
                     &self.inner.node_id,
                     vec![target.clone()],
                     &sha,
@@ -840,7 +853,7 @@ impl MeshRuntime {
                 let offer = MeshWireMessage::FileOffer {
                     transfer_id: record.id.clone(),
                     filename: filename.clone(),
-                    size_bytes: bytes.len() as u64,
+                    size_bytes: total_bytes,
                     sha256: sha.clone(),
                     source_node: self.inner.node_id.clone(),
                     target_nodes: vec![target.clone()],
@@ -864,7 +877,7 @@ impl MeshRuntime {
                 self.inner.emit(MeshRuntimeEvent::Transfer(record.clone()));
 
                 let mut send_error: Option<String> = None;
-                if bytes.is_empty() {
+                if total_bytes == 0 {
                     let chunk = MeshWireMessage::FileChunk {
                         transfer_id: record.id.clone(),
                         offset: 0,
@@ -875,23 +888,57 @@ impl MeshRuntime {
                         send_error = Some(error.to_string());
                     }
                 } else {
-                    for (index, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
-                        let offset = (index * CHUNK_BYTES) as u64;
-                        let eof = offset + chunk.len() as u64 == bytes.len() as u64;
-                        let message = MeshWireMessage::FileChunk {
-                            transfer_id: record.id.clone(),
-                            offset,
-                            data_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
-                            eof,
-                        };
-                        if let Err(error) = self.inner.send_to(target, message) {
-                            send_error = Some(error.to_string());
-                            break;
+                    match tokio::fs::File::open(&path).await {
+                        Ok(mut file) => {
+                            let mut buf = vec![0u8; CHUNK_BYTES];
+                            let mut offset: u64 = 0;
+                            let mut chunks_sent: u64 = 0;
+                            loop {
+                                match file.read(&mut buf).await {
+                                    Ok(0) => {
+                                        if offset < total_bytes {
+                                            send_error = Some(format!(
+                                                "file truncated while sending ({offset}/{total_bytes} bytes)"
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        let next_offset = offset.saturating_add(n as u64);
+                                        let eof = next_offset >= total_bytes;
+                                        let message = MeshWireMessage::FileChunk {
+                                            transfer_id: record.id.clone(),
+                                            offset,
+                                            data_base64: base64::engine::general_purpose::STANDARD
+                                                .encode(&buf[..n]),
+                                            eof,
+                                        };
+                                        if let Err(error) = self.inner.send_to(target, message) {
+                                            send_error = Some(error.to_string());
+                                            break;
+                                        }
+                                        offset = next_offset;
+                                        chunks_sent += 1;
+                                        record.transferred_bytes = offset;
+                                        // Throttle UI progress updates (~every 256 KB) to avoid event flooding.
+                                        if !eof && chunks_sent % 4 == 0 {
+                                            self.inner.transfers.track(record.clone());
+                                            self.inner
+                                                .emit(MeshRuntimeEvent::Transfer(record.clone()));
+                                        }
+                                        if eof {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        send_error = Some(format!("read file {path}: {err}"));
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        record.transferred_bytes += chunk.len() as u64;
-                        if !eof {
-                            self.inner.transfers.track(record.clone());
-                            self.inner.emit(MeshRuntimeEvent::Transfer(record.clone()));
+                        Err(err) => {
+                            send_error = Some(format!("open file {path}: {err}"));
                         }
                     }
                 }
@@ -1457,7 +1504,7 @@ impl RuntimeInner {
             pty_sessions: self.pty.session_infos(),
             custom_tasks: self.config.custom_tasks(),
             task_statuses: self.tasks.statuses(),
-            audit_events: self.audit.query(None, None, Some(500)),
+            audit_events: self.audit.query(None, None, Some(200)),
         }
     }
 
@@ -1500,6 +1547,33 @@ impl RuntimeInner {
 
     fn clipboard_mode_for(&self, node_id: &str) -> ClipboardSyncMode {
         self.config.clipboard_mode(node_id)
+    }
+
+    fn local_clipboard_mode(&self) -> ClipboardSyncMode {
+        *self
+            .local_clipboard_mode
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn is_authorized_udp_peer(&self, source_node: &str, src_ip: IpAddr) -> bool {
+        if self.is_isolated(source_node) {
+            return false;
+        }
+        let peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(peer) = peers.get(source_node) else {
+            return false;
+        };
+        if peer.tx.is_none() {
+            return false;
+        }
+        match peer.peer_ip.or_else(|| peer.addr.parse::<IpAddr>().ok()) {
+            Some(expected_ip) => expected_ip == src_ip || (expected_ip.is_loopback() && src_ip.is_loopback()),
+            None => false,
+        }
     }
 
     fn set_isolated_node(&self, node_id: &str, isolated: bool) -> Result<()> {
@@ -1624,10 +1698,12 @@ impl RuntimeInner {
         conn_id: String,
         fingerprint: String,
         addr: String,
+        peer_ip: Option<IpAddr>,
     ) {
         info.status = PeerStatus::Online;
         info.is_local = false;
         let _ = self.config.update_peer_metadata(&info, Some(&addr));
+        let resolved_ip = peer_ip.or_else(|| addr.parse::<IpAddr>().ok());
         {
             let mut peers = self
                 .peers
@@ -1638,6 +1714,7 @@ impl RuntimeInner {
                 .or_insert_with(|| PeerConn {
                     info: info.clone(),
                     addr: addr.clone(),
+                    peer_ip: resolved_ip,
                     fingerprint: fingerprint.clone(),
                     tx: None,
                     high_tx: None,
@@ -1648,6 +1725,7 @@ impl RuntimeInner {
             }
             entry.info = info;
             entry.addr = addr;
+            entry.peer_ip = resolved_ip;
             entry.fingerprint = fingerprint;
             entry.tx = Some(tx);
             entry.high_tx = Some(high_tx);
@@ -1681,6 +1759,18 @@ impl RuntimeInner {
             }
         };
         if changed {
+            // Terminate orphan local PTYs opened by this peer and notify UI for dead remote tabs.
+            let dead_remote_ptys = self.pty.close_all_for_peer(node_id);
+            for session_id in dead_remote_ptys {
+                self.emit(MeshRuntimeEvent::PtyExit {
+                    session_id,
+                    exit_code: None,
+                });
+            }
+            // Cancel and clean up any partial inbound file transfers from this peer.
+            for cancelled in self.transfers.cancel_from_peer(node_id) {
+                self.emit(MeshRuntimeEvent::Transfer(cancelled));
+            }
             let reset_focus = {
                 let mut focused = self
                     .focused
@@ -1770,15 +1860,43 @@ impl RuntimeInner {
         self.emit_state();
     }
 
+    /// Validate the active 6-digit pairing code.  Consumes the code on success
+    /// (one-time use) and invalidates it after 5 failed attempts to block brute force.
     fn verify_pairing_code(&self, code: &str) -> bool {
-        let guard = self
-            .pairing
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        match guard.as_ref() {
-            Some(pairing) => pairing.expires_at > Utc::now() && pairing.info.code == code,
-            None => false,
+        const MAX_FAILED_ATTEMPTS: u8 = 5;
+        let (accepted, state_changed) = {
+            let mut guard = self
+                .pairing
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match guard.as_mut() {
+                Some(pairing) => {
+                    if pairing.expires_at <= Utc::now() {
+                        *guard = None;
+                        (false, true)
+                    } else if pairing.info.code == code {
+                        *guard = None;
+                        (true, true)
+                    } else {
+                        pairing.failed_attempts = pairing.failed_attempts.saturating_add(1);
+                        if pairing.failed_attempts >= MAX_FAILED_ATTEMPTS {
+                            tracing::warn!(
+                                "pairing code invalidated after {MAX_FAILED_ATTEMPTS} failed attempts"
+                            );
+                            *guard = None;
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
+                    }
+                }
+                None => (false, false),
+            }
+        };
+        if state_changed {
+            self.emit_state();
         }
+        accepted
     }
 
     fn trusts(&self, node_id: &str, fingerprint: &str) -> bool {
@@ -1876,12 +1994,25 @@ impl Drop for RuntimeInner {
     }
 }
 
+fn format_peer_connect_error(addr: &str, control_port: u16, err: std::io::Error) -> anyhow::Error {
+    #[cfg(target_os = "macos")]
+    {
+        if err.raw_os_error() == Some(65) || err.kind() == std::io::ErrorKind::PermissionDenied {
+            return anyhow!(
+                "connect to {addr}:{control_port} failed ({err}) — macOS 本地网络权限拦截了出站连接，请在「系统设置 → 隐私与安全性 → 本地网络」中重新开关 MeshDesk 后重试"
+            );
+        }
+    }
+    anyhow!("connect to {addr}:{control_port} failed: {err}")
+}
+
 fn push_handle(inner: &Arc<RuntimeInner>, handle: JoinHandle<()>) {
-    inner
+    let mut handles = inner
         .join_handles
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .push(handle);
+        .unwrap_or_else(|poison| poison.into_inner());
+    handles.retain(|existing| !existing.is_finished());
+    handles.push(handle);
 }
 
 fn local_ip() -> IpAddr {
@@ -2149,9 +2280,12 @@ async fn dial_trusted_peer(inner: Arc<RuntimeInner>, peer: TrustedPeer) {
         node_id: peer.node_id.clone(),
     };
 
-    let client_config = inner
+    let Ok(client_config) = inner
         .identity
-        .client_config(vec![peer.cert_fingerprint.clone()], false);
+        .client_config(vec![peer.cert_fingerprint.clone()], false)
+    else {
+        return;
+    };
     let tcp = match tokio::time::timeout(
         StdDuration::from_secs(5),
         TcpStream::connect((peer.addr.as_str(), peer.control_port)),
@@ -2162,6 +2296,7 @@ async fn dial_trusted_peer(inner: Arc<RuntimeInner>, peer: TrustedPeer) {
         _ => return,
     };
     tcp.set_nodelay(true).ok();
+    let peer_ip = tcp.peer_addr().ok().map(|a| a.ip());
     let Ok(server_name) = ServerName::try_from(peer.addr.clone()) else {
         return;
     };
@@ -2227,6 +2362,7 @@ async fn dial_trusted_peer(inner: Arc<RuntimeInner>, peer: TrustedPeer) {
         conn_id.clone(),
         cert_fingerprint,
         peer.addr.clone(),
+        peer_ip,
     );
     inner.send_topology_sync(&tx);
     let write_handle = tokio::spawn(peer_write_loop(writer, high_rx, rx));
@@ -2344,6 +2480,10 @@ async fn handle_inbound(
         .await
         .context("TLS accept timed out")?
         .context("TLS accept failed")?;
+    // Strictly extract the client certificate fingerprint verified by the mTLS handshake.
+    let verified_client_fp =
+        tls::peer_certificate_fingerprint(tls.get_ref().1.peer_certificates())
+            .ok_or_else(|| anyhow!("peer did not present a verified mTLS client certificate"))?;
     let (mut reader, writer) = tokio::io::split(tls);
     let (tx, rx) = mpsc::unbounded_channel();
     let (high_tx, high_rx) = mpsc::unbounded_channel();
@@ -2367,6 +2507,14 @@ async fn handle_inbound(
                 pairing_code,
                 cert_fingerprint,
             } => {
+                if !cert_fingerprint.is_empty() && cert_fingerprint != verified_client_fp {
+                    let _ = tx.send(MeshWireMessage::PairAccept {
+                        accepted: false,
+                        node: inner.local_node_info(),
+                        reason: Some("mTLS client certificate fingerprint mismatch".into()),
+                    });
+                    return Ok(());
+                }
                 let accepted = inner.verify_pairing_code(&pairing_code);
                 if !accepted {
                     let _ = tx.send(MeshWireMessage::PairAccept {
@@ -2396,7 +2544,7 @@ async fn handle_inbound(
                     addr: info.addr.clone(),
                     control_port: info.control_port,
                     input_port: info.input_port,
-                    cert_fingerprint: cert_fingerprint.clone(),
+                    cert_fingerprint: verified_client_fp.clone(),
                     displays: info.displays.clone(),
                 };
                 if let Err(error) = inner.config.upsert_peer(trusted) {
@@ -2407,8 +2555,9 @@ async fn handle_inbound(
                     tx.clone(),
                     high_tx.clone(),
                     conn_id.clone(),
-                    cert_fingerprint,
+                    verified_client_fp.clone(),
                     info.addr.clone(),
+                    Some(peer_addr.ip()),
                 );
                 let _ = tx.send(MeshWireMessage::PairAccept {
                     accepted: true,
@@ -2427,8 +2576,14 @@ async fn handle_inbound(
                 if protocol_version != PROTOCOL_VERSION {
                     bail!("unsupported protocol version {protocol_version}");
                 }
-                if !inner.trusts(&node.node_id, &cert_fingerprint) {
-                    bail!("untrusted peer {} fingerprint", node.node_id);
+                if cert_fingerprint != verified_client_fp {
+                    bail!(
+                        "peer {} claimed fingerprint does not match mTLS client certificate",
+                        node.node_id
+                    );
+                }
+                if !inner.trusts(&node.node_id, &verified_client_fp) {
+                    bail!("untrusted peer {} mTLS certificate fingerprint", node.node_id);
                 }
                 let mut info = node;
                 if !peer_addr.ip().is_unspecified() {
@@ -2444,8 +2599,9 @@ async fn handle_inbound(
                     tx.clone(),
                     high_tx.clone(),
                     conn_id.clone(),
-                    cert_fingerprint,
+                    verified_client_fp.clone(),
                     info.addr.clone(),
+                    Some(peer_addr.ip()),
                 );
                 let _ = tx.send(MeshWireMessage::Hello {
                     protocol_version: PROTOCOL_VERSION,
@@ -2479,15 +2635,20 @@ fn spawn_udp_listener(inner: Arc<RuntimeInner>) {
             match tokio::time::timeout(StdDuration::from_millis(500), udp.recv_from(&mut buffer))
                 .await
             {
-                Ok(Ok((length, _addr))) => match decode_input_datagram(&buffer[..length]) {
+                Ok(Ok((length, src_addr))) => match decode_input_datagram(&buffer[..length]) {
                     Ok(datagram) => {
                         if datagram.target_node != inner_for_task.node_id {
                             continue;
                         }
-                        if inner_for_task.is_isolated(&datagram.source_node) {
+                        if !inner_for_task.kvm_enabled.load(Ordering::Relaxed) {
                             continue;
                         }
-                        if !inner_for_task.kvm_enabled.load(Ordering::Relaxed) {
+                        if !inner_for_task.is_authorized_udp_peer(&datagram.source_node, src_addr.ip()) {
+                            tracing::debug!(
+                                source = %datagram.source_node,
+                                addr = %src_addr,
+                                "dropped unauthorized UDP input datagram"
+                            );
                             continue;
                         }
                         inner_for_task.emit(MeshRuntimeEvent::RemoteInput(datagram));
@@ -2522,9 +2683,12 @@ fn spawn_clipboard_forwarder(
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() { break; }
                 }
-                item = receiver.recv() => {
-                    let Some(item) = item else { break; };
+                event = receiver.recv() => {
+                    let Some(item) = event else { break; };
                     inner_for_task.emit(MeshRuntimeEvent::Clipboard(item.clone()));
+                    if inner_for_task.local_clipboard_mode() == ClipboardSyncMode::Paused {
+                        continue;
+                    }
                     let targets: Vec<NodeId> = {
                         let peers = inner_for_task
                             .peers
@@ -2540,7 +2704,7 @@ fn spawn_clipboard_forwarder(
                         if inner_for_task.is_isolated(&target) {
                             continue;
                         }
-                        if inner_for_task.clipboard_mode_for(&target) == ClipboardSyncMode::Paused {
+                        if inner_for_task.clipboard_mode_for(&target) != ClipboardSyncMode::Bidirectional {
                             continue;
                         }
                         let _ = inner_for_task.send_to(
@@ -2548,7 +2712,6 @@ fn spawn_clipboard_forwarder(
                             MeshWireMessage::ClipboardPush { item: item.clone() },
                         );
                     }
-                    inner_for_task.emit_state();
                 }
             }
         }
@@ -2631,7 +2794,7 @@ fn spawn_telemetry_loop(inner: Arc<RuntimeInner>) {
                         tick = tick.wrapping_add(1);
                         continue;
                     }
-                    if tick % 5 == 0 {
+                    if !lightweight && tick % 5 == 0 {
                         platform = audit::detect_platform_state().await;
                     }
                     tick = tick.wrapping_add(1);
@@ -2709,12 +2872,20 @@ fn spawn_audit_watcher(inner: Arc<RuntimeInner>) {
     let store = inner.audit.clone();
     let node_id = inner.node_id.clone();
     let node_name = inner.node_name.clone();
+    let lightweight = inner.lightweight_mode.clone();
     let shutdown = inner.shutdown_tx.subscribe();
     let inner_for_callback = inner.clone();
-    let handle = audit::spawn_watcher(store, node_id, node_name, shutdown, move |event| {
-        inner_for_callback.emit(MeshRuntimeEvent::Audit(event.clone()));
-        inner_for_callback.broadcast(MeshWireMessage::AuditPush { event });
-    });
+    let handle = audit::spawn_watcher(
+        store,
+        node_id,
+        node_name,
+        lightweight,
+        shutdown,
+        move |event| {
+            inner_for_callback.emit(MeshRuntimeEvent::Audit(event.clone()));
+            inner_for_callback.broadcast(MeshWireMessage::AuditPush { event });
+        },
+    );
     push_handle(&inner, handle);
 }
 
@@ -2725,6 +2896,7 @@ fn spawn_discovery_loop(
     let mut shutdown = inner.shutdown_tx.subscribe();
     let inner_for_task = inner.clone();
     let handle = tokio::spawn(async move {
+        let mut last_dial: HashMap<NodeId, tokio::time::Instant> = HashMap::new();
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -2785,10 +2957,18 @@ fn spawn_discovery_loop(
                                 if !inner_for_task.peer_online(&peer.node_id)
                                     && !inner_for_task.is_isolated(&peer.node_id)
                                 {
-                                    let inner_dial = inner_for_task.clone();
-                                    tokio::spawn(async move {
-                                        dial_trusted_peer(inner_dial, tp).await;
-                                    });
+                                    let now = tokio::time::Instant::now();
+                                    let due = last_dial
+                                        .get(&peer.node_id)
+                                        .map(|prev| now.duration_since(*prev) >= StdDuration::from_secs(12))
+                                        .unwrap_or(true);
+                                    if trusted_changed || due {
+                                        last_dial.insert(peer.node_id.clone(), now);
+                                        let inner_dial = inner_for_task.clone();
+                                        tokio::spawn(async move {
+                                            dial_trusted_peer(inner_dial, tp).await;
+                                        });
+                                    }
                                 }
                             }
                             if disc_changed || trusted_changed {
@@ -2929,12 +3109,14 @@ async fn handle_wire(
             if inner.is_isolated(origin) {
                 return;
             }
-            if inner.clipboard_mode_for(origin) != ClipboardSyncMode::Bidirectional {
+            if inner.local_clipboard_mode() != ClipboardSyncMode::Bidirectional {
+                return;
+            }
+            if inner.clipboard_mode_for(origin) == ClipboardSyncMode::Paused {
                 return;
             }
             if inner.clipboard.apply_remote(item.clone()) {
                 inner.emit(MeshRuntimeEvent::Clipboard(item));
-                inner.emit_state();
             }
         }
         MeshWireMessage::FileOffer {
@@ -2997,8 +3179,8 @@ async fn handle_wire(
                         error: outcome.error,
                     },
                 );
+                inner.emit_state();
             }
-            inner.emit_state();
         }
         MeshWireMessage::FileAck {
             transfer_id,
@@ -3081,20 +3263,24 @@ async fn handle_wire(
             session_id,
             exit_code,
         } => {
-            if let Some(peer) = source {
-                inner.pty.close_owned_by(&session_id, peer);
+            let closed = if let Some(peer) = source {
+                let a = inner.pty.close_owned_by(&session_id, peer);
+                let b = inner.pty.close_remote_session(&session_id, peer);
+                a || b
+            } else {
+                false
+            };
+            if closed {
+                inner.emit(MeshRuntimeEvent::PtyExit {
+                    session_id,
+                    exit_code,
+                });
+                inner.emit_state();
             }
-            inner.pty.close(&session_id);
-            inner.emit(MeshRuntimeEvent::PtyExit {
-                session_id,
-                exit_code,
-            });
-            inner.emit_state();
         }
         MeshWireMessage::AuditPush { event } => {
             inner.audit.add(event.clone());
             inner.emit(MeshRuntimeEvent::Audit(event));
-            inner.emit_state();
         }
         MeshWireMessage::NodeControl { action } => {
             let Some(peer) = source else {
@@ -3580,6 +3766,183 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mtls_rejects_spoofed_hello_fingerprint_and_pairing_is_single_use_rate_limited() {
+        let dir_host = std::env::temp_dir().join(format!("meshdesk-sec-host-{}", Uuid::new_v4()));
+        let dir_good = std::env::temp_dir().join(format!("meshdesk-sec-good-{}", Uuid::new_v4()));
+        let dir_evil = std::env::temp_dir().join(format!("meshdesk-sec-evil-{}", Uuid::new_v4()));
+
+        let opts = |name: &str, dir: &std::path::Path| MeshStartOptions {
+            node_name: Some(name.into()),
+            data_dir: Some(dir.to_path_buf()),
+            control_port: Some(0),
+            input_port: Some(0),
+            bind_addr: Some("127.0.0.1".into()),
+            advertise_addr: Some("127.0.0.1".into()),
+            disable_clipboard: true,
+            disable_mdns: true,
+            ..Default::default()
+        };
+
+        let host = MeshRuntime::start(opts("host", &dir_host)).await.expect("host");
+        let good = MeshRuntime::start(opts("good", &dir_good)).await.expect("good");
+        let evil = MeshRuntime::start(opts("evil", &dir_evil)).await.expect("evil");
+        let host_port = host.control_port();
+
+        // 1. Pairing code locks out after 5 wrong attempts.
+        let p1 = host.start_pairing();
+        let wrong = if p1.code == "000000" { "111111" } else { "000000" };
+        for _ in 0..5 {
+            assert!(
+                evil.join_peer("127.0.0.1".into(), host_port, wrong.into())
+                    .await
+                    .is_err()
+            );
+        }
+        // Even the real code is now invalidated!
+        assert!(
+            good.join_peer("127.0.0.1".into(), host_port, p1.code.clone())
+                .await
+                .is_err(),
+            "pairing code must be invalidated after 5 failed attempts"
+        );
+
+        // 2. Fresh code works once and is immediately consumed (cannot be reused by evil).
+        let p2 = host.start_pairing();
+        good.join_peer("127.0.0.1".into(), host_port, p2.code.clone())
+            .await
+            .expect("good peer pairs");
+        assert!(
+            evil.join_peer("127.0.0.1".into(), host_port, p2.code.clone())
+                .await
+                .is_err(),
+            "pairing code must be single-use"
+        );
+
+        // 3. Attacker presenting its own mTLS cert cannot spoof good's node_id + fingerprint in Hello.
+        let good_id = good.local_node_id();
+        let good_fp = good.inner.identity.fingerprint.clone();
+        let evil_tls_cfg = evil
+            .inner
+            .identity
+            .client_config(vec![host.inner.identity.fingerprint.clone()], false)
+            .expect("evil client cfg");
+        let tcp = TcpStream::connect(("127.0.0.1", host_port)).await.expect("tcp");
+        let tls = TlsConnector::from(evil_tls_cfg)
+            .connect(ServerName::try_from("127.0.0.1".to_string()).unwrap(), tcp)
+            .await
+            .expect("evil mTLS connect");
+        let (mut reader, mut writer) = tokio::io::split(tls);
+        let spoofed_hello = MeshWireMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            node: NodeInfo {
+                node_id: good_id,
+                name: "spoofed".into(),
+                os: OsKind::MacOs,
+                role: NodeRole::Desktop,
+                addr: "127.0.0.1".into(),
+                control_port: 29710,
+                input_port: 29711,
+                displays: Vec::new(),
+                status: PeerStatus::Online,
+                rtt_ms: None,
+                clipboard_mode: ClipboardSyncMode::Bidirectional,
+                scroll_invert: false,
+                ssh_enabled: false,
+                is_local: false,
+                is_elevated: false,
+                has_accessibility: false,
+            },
+            cert_fingerprint: good_fp,
+        };
+        write_frame(&mut writer, &spoofed_hello).await.expect("write");
+        let reply = tokio::time::timeout(StdDuration::from_secs(2), read_frame(&mut reader)).await;
+        assert!(
+            matches!(reply, Ok(Ok(None)) | Ok(Err(_))),
+            "host must reject spoofed Hello fingerprint over mTLS, got {reply:?}"
+        );
+
+        host.shutdown();
+        good.shutdown();
+        evil.shutdown();
+        let _ = std::fs::remove_dir_all(dir_host);
+        let _ = std::fs::remove_dir_all(dir_good);
+        let _ = std::fs::remove_dir_all(dir_evil);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clipboard_local_send_only_and_paused_modes_are_enforced() {
+        let dir_a = std::env::temp_dir().join(format!("meshdesk-clip-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("meshdesk-clip-b-{}", Uuid::new_v4()));
+
+        let opts = |name: &str, dir: &std::path::Path| MeshStartOptions {
+            node_name: Some(name.into()),
+            data_dir: Some(dir.to_path_buf()),
+            control_port: Some(0),
+            input_port: Some(0),
+            bind_addr: Some("127.0.0.1".into()),
+            advertise_addr: Some("127.0.0.1".into()),
+            disable_clipboard: true,
+            disable_mdns: true,
+            ..Default::default()
+        };
+
+        let a = MeshRuntime::start(opts("a", &dir_a)).await.expect("a");
+        let b = MeshRuntime::start(opts("b", &dir_b)).await.expect("b");
+        let a_id = a.local_node_id();
+        let pairing = b.start_pairing();
+        a.join_peer("127.0.0.1".into(), b.control_port(), pairing.code)
+            .await
+            .expect("pair");
+
+        // Set A to Paused -> A must NOT send to B, and must NOT accept from B.
+        a.set_clipboard_mode(&a_id, ClipboardSyncMode::Paused).expect("pause a");
+        tokio::time::sleep(StdDuration::from_millis(120)).await;
+        let _ = a.push_clipboard_text("from-paused-a".into());
+        let _ = b.push_clipboard_text("to-paused-a".into());
+        tokio::time::sleep(StdDuration::from_millis(250)).await;
+        assert!(
+            !b.state_snapshot()
+                .clipboard_history
+                .iter()
+                .any(|c| matches!(&c.content, ClipboardContent::Text { text } if text == "from-paused-a")),
+            "paused node A must not broadcast local clipboard"
+        );
+        assert!(
+            !a.state_snapshot()
+                .clipboard_history
+                .iter()
+                .any(|c| matches!(&c.content, ClipboardContent::Text { text } if text == "to-paused-a")),
+            "paused node A must not accept remote clipboard"
+        );
+
+        // Set A to SendOnly -> A sends to B, but still rejects incoming from B.
+        a.set_clipboard_mode(&a_id, ClipboardSyncMode::SendOnly).expect("send-only a");
+        tokio::time::sleep(StdDuration::from_millis(120)).await;
+        let _ = a.push_clipboard_text("from-send-only-a".into());
+        let _ = b.push_clipboard_text("to-send-only-a".into());
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
+        assert!(
+            b.state_snapshot()
+                .clipboard_history
+                .iter()
+                .any(|c| matches!(&c.content, ClipboardContent::Text { text } if text == "from-send-only-a")),
+            "send-only node A must still broadcast to bidirectional peer B"
+        );
+        assert!(
+            !a.state_snapshot()
+                .clipboard_history
+                .iter()
+                .any(|c| matches!(&c.content, ClipboardContent::Text { text } if text == "to-send-only-a")),
+            "send-only node A must reject incoming remote clipboard from B"
+        );
+
+        a.shutdown();
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
 }
 
 #[cfg(test)]
@@ -3588,10 +3951,11 @@ mod runtime_udp_probe {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_receives_input_datagram() {
-        let dir = std::env::temp_dir().join(format!("meshdesk-udp-probe-{}", Uuid::new_v4()));
-        let runtime = MeshRuntime::start(MeshStartOptions {
-            node_name: Some("udp-probe".into()),
-            data_dir: Some(dir.clone()),
+        let dir_a = std::env::temp_dir().join(format!("meshdesk-udp-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("meshdesk-udp-b-{}", Uuid::new_v4()));
+        let opts = |name: &str, dir: &std::path::Path| MeshStartOptions {
+            node_name: Some(name.into()),
+            data_dir: Some(dir.to_path_buf()),
             control_port: Some(0),
             input_port: Some(0),
             bind_addr: Some("127.0.0.1".into()),
@@ -3599,38 +3963,66 @@ mod runtime_udp_probe {
             disable_clipboard: true,
             disable_mdns: true,
             ..Default::default()
-        })
-        .await
-        .expect("start");
+        };
+        let runtime = MeshRuntime::start(opts("udp-host", &dir_a)).await.expect("start a");
+        let peer = MeshRuntime::start(opts("udp-peer", &dir_b)).await.expect("start b");
         let mut events = runtime.subscribe();
-        let datagram = InputDatagram {
-            seq: 1,
-            source_node: "remote".into(),
+        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("sender");
+
+        // 1. Unauthenticated UDP sender MUST be dropped.
+        let unauth = InputDatagram {
+            seq: 99,
+            source_node: "untrusted-attacker".into(),
             target_node: runtime.local_node_id(),
             event: InputEvent::ReleaseAll,
         };
-        let bytes = encode_input_datagram(&datagram).expect("serialize");
-        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("sender");
         sender
-            .send_to(&bytes, ("127.0.0.1", runtime.input_port()))
+            .send_to(&encode_input_datagram(&unauth).unwrap(), ("127.0.0.1", runtime.input_port()))
             .await
-            .expect("send");
+            .expect("send unauth");
+        let unauth_res = tokio::time::timeout(StdDuration::from_millis(300), async {
+            loop {
+                match events.recv().await {
+                    Ok(MeshRuntimeEvent::RemoteInput(d)) if d.seq == 99 => return true,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await;
+        assert!(unauth_res.is_err(), "unauthenticated UDP input datagram must be dropped");
+
+        // 2. Pair peer over mTLS; authorized UDP datagram from peer's verified IP MUST succeed.
+        let pairing = runtime.start_pairing();
+        peer.join_peer("127.0.0.1".into(), runtime.control_port(), pairing.code)
+            .await
+            .expect("pair");
+        let datagram = InputDatagram {
+            seq: 1,
+            source_node: peer.local_node_id(),
+            target_node: runtime.local_node_id(),
+            event: InputEvent::ReleaseAll,
+        };
+        sender
+            .send_to(&encode_input_datagram(&datagram).unwrap(), ("127.0.0.1", runtime.input_port()))
+            .await
+            .expect("send auth");
         let mut got = false;
         let deadline = tokio::time::Instant::now() + StdDuration::from_secs(3);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(StdDuration::from_millis(250), events.recv()).await {
-                Ok(Ok(MeshRuntimeEvent::RemoteInput(d))) => {
-                    if d.seq == 1 {
-                        got = true;
-                        break;
-                    }
+                Ok(Ok(MeshRuntimeEvent::RemoteInput(d))) if d.seq == 1 => {
+                    got = true;
+                    break;
                 }
                 Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
                 _ => {}
             }
         }
-        assert!(got, "runtime did not receive UDP input");
+        assert!(got, "runtime did not receive authorized UDP input");
         runtime.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
+        peer.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

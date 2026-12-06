@@ -177,11 +177,13 @@ async fn three_node_mesh_end_to_end() {
         )
         .await
         .expect("B joins A");
+    // Pairing codes are single-use; generate a fresh code for Node C.
+    let pairing_a2 = node_a.start_pairing();
     let info_c = node_c
         .join_peer(
             "127.0.0.1".into(),
             node_a.control_port(),
-            pairing_a.code.clone(),
+            pairing_a2.code.clone(),
         )
         .await
         .expect("C joins A");

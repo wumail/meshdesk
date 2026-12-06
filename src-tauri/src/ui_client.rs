@@ -7,8 +7,9 @@
 
 #![cfg(target_os = "macos")]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use meshdesk_input::platform;
@@ -23,17 +24,23 @@ use tauri::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex as AsyncMutex;
-use tracing::{debug, error, info, warn};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tracing::{debug, error, info};
 
 use crate::ipc_proto::{
     self, ClientHandshake, DaemonEndpoint, DaemonPushEvent, RpcRequest, RpcResponse,
 };
 
+type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+/// Full-duplex multiplexed IPC client so long-running RPCs (`join_peer`,
+/// `send_files`, `run_custom_task`) never head-of-line block interactive RPCs
+/// (`pty_write`, `focus_node`, `trigger_panic_release`).
 struct RpcClient {
     endpoint: DaemonEndpoint,
     next_id: AtomicU64,
-    conn: AsyncMutex<Option<(BufReader<tokio::net::tcp::OwnedReadHalf>, tokio::net::tcp::OwnedWriteHalf)>>,
+    pending: PendingMap,
+    writer_tx: AsyncMutex<Option<mpsc::UnboundedSender<String>>>,
 }
 
 impl RpcClient {
@@ -41,14 +48,18 @@ impl RpcClient {
         Self {
             endpoint,
             next_id: AtomicU64::new(1),
-            conn: AsyncMutex::new(None),
+            pending: Arc::new(StdMutex::new(HashMap::new())),
+            writer_tx: AsyncMutex::new(None),
         }
     }
 
-    async fn connect_rpc(
-        &self,
-    ) -> Result<(BufReader<tokio::net::tcp::OwnedReadHalf>, tokio::net::tcp::OwnedWriteHalf), String>
-    {
+    async fn ensure_writer(&self) -> Result<mpsc::UnboundedSender<String>, String> {
+        let mut guard = self.writer_tx.lock().await;
+        if let Some(tx) = guard.as_ref() {
+            if !tx.is_closed() {
+                return Ok(tx.clone());
+            }
+        }
         let stream = TcpStream::connect(("127.0.0.1", self.endpoint.port))
             .await
             .map_err(|e| format!("connect daemon IPC failed: {e}"))?;
@@ -63,7 +74,58 @@ impl RpcClient {
         w.write_all(line.as_bytes())
             .await
             .map_err(|e| format!("send IPC handshake failed: {e}"))?;
-        Ok((BufReader::new(r), w))
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(out) = rx.recv().await {
+                if w.write_all(out.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pending_reader = self.pending.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(r);
+            let mut resp_line = String::new();
+            loop {
+                resp_line.clear();
+                match reader.read_line(&mut resp_line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let Ok(resp) = serde_json::from_str::<RpcResponse>(resp_line.trim()) else {
+                            continue;
+                        };
+                        let waiter = pending_reader
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&resp.id);
+                        if let Some(tx) = waiter {
+                            let res = if resp.ok {
+                                Ok(resp.result.unwrap_or(Value::Null))
+                            } else {
+                                Err(resp
+                                    .error
+                                    .unwrap_or_else(|| "daemon RPC error".to_string()))
+                            };
+                            let _ = tx.send(res);
+                        }
+                    }
+                }
+            }
+            // Fail any in-flight waiters cleanly if the IPC connection drops.
+            let drained: Vec<_> = pending_reader
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .drain()
+                .collect();
+            for (_, waiter) in drained {
+                let _ = waiter.send(Err("daemon IPC connection closed".to_string()));
+            }
+        });
+
+        *guard = Some(tx.clone());
+        Ok(tx)
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -76,38 +138,37 @@ impl RpcClient {
         let mut req_line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         req_line.push('\n');
 
-        let mut guard = self.conn.lock().await;
         for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.connect_rpc().await?);
-            }
-            let (reader, writer) = guard.as_mut().unwrap();
-            if writer.write_all(req_line.as_bytes()).await.is_err() {
-                *guard = None;
+            let tx = self.ensure_writer().await?;
+            let (resp_tx, resp_rx) = oneshot::channel();
+            self.pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id, resp_tx);
+            if tx.send(req_line.clone()).is_err() {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id);
+                *self.writer_tx.lock().await = None;
                 if attempt == 0 {
                     continue;
                 }
                 return Err("daemon IPC write failed".to_string());
             }
-            let mut resp_line = String::new();
-            match reader.read_line(&mut resp_line).await {
-                Ok(0) | Err(_) => {
-                    *guard = None;
+            match resp_rx.await {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(err)) if attempt == 0 && err == "daemon IPC connection closed" => {
+                    *self.writer_tx.lock().await = None;
+                    continue;
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    *self.writer_tx.lock().await = None;
                     if attempt == 0 {
                         continue;
                     }
                     return Err("daemon IPC connection closed".to_string());
-                }
-                Ok(_) => {
-                    let resp: RpcResponse = serde_json::from_str(resp_line.trim())
-                        .map_err(|e| format!("invalid daemon RPC response: {e}"))?;
-                    return if resp.ok {
-                        Ok(resp.result.unwrap_or(Value::Null))
-                    } else {
-                        Err(resp
-                            .error
-                            .unwrap_or_else(|| "daemon RPC error".to_string()))
-                    };
                 }
             }
         }
@@ -867,9 +928,16 @@ pub fn run_ui_subprocess() {
                 });
             }
         } else if let RunEvent::ExitRequested { .. } = event {
-            // Normal Dock Quit (Cmd+Q) on the UI window only closes the console unless
-            // user explicitly picked Quit in tray/mini or close_to_lightweight is false.
-            warn!("UI subprocess exiting");
+            let close_light = app_handle
+                .try_state::<UiProxyState>()
+                .map(|st| st.close_to_lightweight.load(Ordering::Relaxed))
+                .unwrap_or(true);
+            if !close_light {
+                if let Some(ep) = ipc_proto::read_endpoint() {
+                    let _ = ipc_proto::send_oneshot_rpc(&ep, "quit_app", Value::Null);
+                }
+            }
+            info!("UI subprocess exiting");
         }
     });
 }

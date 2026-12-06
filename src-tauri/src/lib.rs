@@ -5,6 +5,16 @@
 //! `IPC_CONTRACT.md`. Command argument names are explicitly camel-cased so the
 //! Rust and `frontend/src/lib/ipc.ts` surfaces cannot drift.
 
+#![allow(dead_code)]
+
+mod ipc_proto;
+#[cfg(target_os = "macos")]
+mod daemon;
+#[cfg(target_os = "macos")]
+mod macos_bridge;
+#[cfg(target_os = "macos")]
+mod ui_client;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -60,12 +70,16 @@ pub struct DesktopState {
     mini_visible: AtomicBool,
     mini_ready: AtomicBool,
     mini_pending_show: AtomicBool,
+    hud_ready: AtomicBool,
+    hud_pending_show: AtomicBool,
     mini_creating: AtomicBool,
     main_creating: AtomicBool,
     hud_creating: AtomicBool,
     mini_visibility_seq: AtomicU64,
     main_visibility_seq: AtomicU64,
     mini_anchor_pos: Mutex<Option<(f64, f64)>>,
+    hud_anchor_pos: Mutex<Option<(f64, f64)>>,
+    last_hud_payload: Mutex<Option<HudPayload>>,
 }
 
 #[derive(Copy, Clone)]
@@ -490,6 +504,24 @@ async fn mini_ready(app: AppHandle, state: State<'_, DesktopState>) -> Result<()
 }
 
 #[tauri::command(rename_all = "camelCase")]
+async fn hud_ready(app: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    state.hud_ready.store(true, Ordering::SeqCst);
+    if state.hud_pending_show.swap(false, Ordering::SeqCst) {
+        let hud_seq = state.hud_seq.load(Ordering::SeqCst);
+        let anchor_pos = *state
+            .hud_anchor_pos
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let (x, y) = anchor_pos.unwrap_or_else(|| compute_hud_position(&handle));
+            reveal_hud_window_blocking(&handle, x, y, hud_seq);
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
 fn set_mini_pinned(state: State<'_, DesktopState>, pinned: bool) -> Result<bool, String> {
     state.mini_pinned.store(pinned, Ordering::Relaxed);
     let _ = state.runtime.set_desktop_preferences(state.current_prefs());
@@ -504,6 +536,15 @@ async fn quit_app(app: AppHandle) -> Result<(), String> {
     }
     app.exit(0);
     Ok(())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn relaunch_app(app: AppHandle) -> Result<(), String> {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.quitting.store(true, Ordering::Relaxed);
+        state.runtime.shutdown();
+    }
+    app.restart();
 }
 
 fn is_autostart_enabled(app: &AppHandle) -> bool {
@@ -736,7 +777,7 @@ fn apply_panic_release(state: &DesktopState) {
     dispatch_outbound_inputs(&runtime, events);
 }
 
-fn coalesce_outbound_inputs(events: Vec<OutboundInput>) -> Vec<OutboundInput> {
+pub(crate) fn coalesce_outbound_inputs(events: Vec<OutboundInput>) -> Vec<OutboundInput> {
     let mut out: Vec<OutboundInput> = Vec::with_capacity(events.len());
     for item in events {
         if let Some(last) = out.last_mut() {
@@ -1148,6 +1189,9 @@ fn os_kind_str(os: OsKind) -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
+const NS_VIEW_TAG_GLASS_VIEW: isize = 96_945_937;
+
+#[cfg(target_os = "macos")]
 fn round_ns_view_layers(view: &objc2_app_kit::NSView, radius: f64) {
     view.setWantsLayer(true);
     if let Some(layer) = view.layer() {
@@ -1169,11 +1213,20 @@ fn apply_macos_rounded_corners_on_main(win: &WebviewWindow, radius: f64) {
     ns_window.setOpaque(false);
     ns_window.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
     if let Some(content_view) = ns_window.contentView() {
-        round_ns_view_layers(&content_view, radius);
         let subviews = content_view.subviews();
+        let mut has_glass_view = false;
         for idx in 0..subviews.count() {
             let sub = subviews.objectAtIndex(idx);
-            round_ns_view_layers(&sub, radius);
+            if sub.tag() == NS_VIEW_TAG_GLASS_VIEW {
+                // Keep macOS 26+ NSGlassEffectView's native layer unmasked so its
+                // optical Liquid Glass bezel refraction & specular edge stay intact.
+                has_glass_view = true;
+            } else {
+                round_ns_view_layers(&sub, radius);
+            }
+        }
+        if !has_glass_view {
+            round_ns_view_layers(&content_view, radius);
         }
     }
     ns_window.invalidateShadow();
@@ -1188,6 +1241,97 @@ fn schedule_memory_reclaim(app: AppHandle) {
             }
         }
         release_process_memory();
+    });
+}
+
+fn compute_hud_position(app: &AppHandle) -> (f64, f64) {
+    let monitor = app.primary_monitor().ok().flatten();
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let (screen_x, screen_y, screen_w, screen_h) = if let Some(ref mon) = monitor {
+        let pos = mon.position().to_logical::<f64>(scale);
+        let size = mon.size().to_logical::<f64>(scale);
+        (pos.x, pos.y, size.width, size.height)
+    } else {
+        (0.0, 0.0, 1440.0, 900.0)
+    };
+    let x = screen_x + (screen_w - HUD_WIDTH) / 2.0;
+    let y = (screen_y + screen_h - HUD_HEIGHT - 72.0).max(screen_y + 32.0);
+    (x, y)
+}
+
+fn reveal_hud_window_blocking(app: &AppHandle, x: f64, y: f64, expected_seq: u64) {
+    let Some(state) = app.try_state::<DesktopState>() else {
+        return;
+    };
+    if state.hud_seq.load(Ordering::SeqCst) != expected_seq {
+        return;
+    }
+    let Some(window) = app.get_webview_window("hud") else {
+        return;
+    };
+    state.hud_pending_show.store(false, Ordering::SeqCst);
+    if let Some(payload) = state
+        .last_hud_payload
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+    {
+        let _ = app.emit_to("hud", "mesh:hud", payload);
+    }
+    let _ = window.set_position(LogicalPosition::new(x, y));
+    let _ = window.set_ignore_cursor_events(true);
+    #[cfg(target_os = "macos")]
+    {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            apply_macos_rounded_corners_on_main(&win, 24.0);
+            let _ = win.show();
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window.show();
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1550)).await;
+        let should_hide = app_handle
+            .try_state::<DesktopState>()
+            .map(|st| st.hud_seq.load(Ordering::SeqCst) == expected_seq)
+            .unwrap_or(false);
+        if !should_hide {
+            return;
+        }
+        if let Some(w) = app_handle.get_webview_window("hud") {
+            let _ = w.hide();
+        }
+
+        // Keep the HUD webview warm for rapid switches, then destroy when idle to free WebKit RAM.
+        #[cfg(not(target_os = "windows"))]
+        {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let should_reclaim = app_handle
+                .try_state::<DesktopState>()
+                .map(|st| {
+                    !st.quitting.load(Ordering::Relaxed)
+                        && st.hud_seq.load(Ordering::SeqCst) == expected_seq
+                        && !st.hud_pending_show.load(Ordering::SeqCst)
+                })
+                .unwrap_or(false);
+            if should_reclaim {
+                if let Some(state) = app_handle.try_state::<DesktopState>() {
+                    state.hud_ready.store(false, Ordering::SeqCst);
+                }
+                let destroy_handle = app_handle.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(w) = destroy_handle.get_webview_window("hud") {
+                        let _ = w.destroy();
+                    }
+                });
+                schedule_memory_reclaim(app_handle);
+            }
+        }
     });
 }
 
@@ -1221,7 +1365,7 @@ fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) 
                 .filter(|s| *s <= 9)
         });
 
-    let seq = state.hud_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let seq = state.hud_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = HudPayload {
         node_id: node.node_id.clone(),
         name: node.name.clone(),
@@ -1230,117 +1374,131 @@ fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) 
         is_local: node.is_local,
         kvm_enabled,
     };
+    *state
+        .last_hud_payload
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(payload.clone());
 
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let monitor = handle.primary_monitor().ok().flatten();
-        let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
-        let (screen_x, screen_y, screen_w, screen_h) = if let Some(ref mon) = monitor {
-            let pos = mon.position().to_logical::<f64>(scale);
-            let size = mon.size().to_logical::<f64>(scale);
-            (pos.x, pos.y, size.width, size.height)
-        } else {
-            (0.0, 0.0, 1440.0, 900.0)
+        let Some(state) = handle.try_state::<DesktopState>() else {
+            return;
         };
-        let x = screen_x + (screen_w - HUD_WIDTH) / 2.0;
-        let y = (screen_y + screen_h - HUD_HEIGHT - 72.0).max(screen_y + 32.0);
+        if state.hud_seq.load(Ordering::SeqCst) != seq {
+            return;
+        }
+        let (x, y) = compute_hud_position(&handle);
+        *state
+            .hud_anchor_pos
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((x, y));
 
-        if let Some(window) = handle.get_webview_window("hud") {
-            #[cfg(target_os = "macos")]
-            {
-                let win = window.clone();
-                let _ = window.run_on_main_thread(move || {
-                    apply_macos_rounded_corners_on_main(&win, 24.0);
-                });
+        if handle.get_webview_window("hud").is_some() {
+            if state.hud_ready.load(Ordering::SeqCst) {
+                reveal_hud_window_blocking(&handle, x, y, seq);
+            } else {
+                state.hud_pending_show.store(true, Ordering::SeqCst);
             }
-            let _ = window.set_position(LogicalPosition::new(x, y));
-            let _ = window.set_ignore_cursor_events(true);
-            let _ = window.show();
-            let _ = handle.emit_to("hud", "mesh:hud", payload);
-        } else if handle
-            .try_state::<DesktopState>()
-            .map(|st| {
-                st.hud_creating
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-            })
-            .unwrap_or(false)
-        {
-            let _guard = CreationGuard {
-                app: handle.clone(),
-                kind: CreationFlag::Hud,
-            };
-            let mut url = format!(
-                "index.html?mode=hud&name={}&os={}&local={}&kvm={}",
-                encode_query_component(&payload.name),
-                os_kind_str(payload.os),
-                if payload.is_local { "1" } else { "0" },
-                if payload.kvm_enabled { "1" } else { "0" },
-            );
-            if let Some(s) = payload.slot {
-                url.push_str(&format!("&slot={s}"));
-            }
-            #[cfg(target_os = "macos")]
-            url.push_str("&vibrancy=macos");
-
-            let builder = WebviewWindowBuilder::new(&handle, "hud", WebviewUrl::App(url.into()))
-                .title("MeshDesk HUD")
-                .inner_size(HUD_WIDTH, HUD_HEIGHT)
-                .position(x, y)
-                .resizable(false)
-                .decorations(false)
-                .always_on_top(true)
-                .focusable(false)
-                .skip_taskbar(true)
-                .transparent(true)
-                .shadow(cfg!(target_os = "macos"))
-                .theme(None)
-                .visible(false);
-
-            #[cfg(target_os = "macos")]
-            let builder = builder
-                .background_color(Color(0, 0, 0, 0))
-                .effects(
-                    EffectsBuilder::new()
-                        .effects([Effect::LiquidGlassRegular, Effect::Popover])
-                        .state(EffectState::Active)
-                        .radius(24.0)
-                        .build(),
-                );
-
-            // IMPORTANT: Always build WebviewWindows directly on a worker thread,
-            // never inside `run_on_main_thread`, to avoid WebView2 COM STA deadlocks.
-            match builder.build() {
-                Ok(window) => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-                        let win = window.clone();
-                        let _ = window.run_on_main_thread(move || {
-                            apply_macos_rounded_corners_on_main(&win, 24.0);
-                        });
-                    }
-                    let _ = window.set_position(LogicalPosition::new(x, y));
-                    let _ = window.set_ignore_cursor_events(true);
-                    let _ = window.show();
-                }
-                Err(error) => debug!(%error, "create HUD overlay window failed"),
-            }
+            return;
         }
 
-        let app_handle = handle.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1550)).await;
-            let should_hide = app_handle
-                .try_state::<DesktopState>()
-                .map(|st| st.hud_seq.load(Ordering::Relaxed) == seq)
-                .unwrap_or(false);
-            if should_hide {
-                if let Some(w) = app_handle.get_webview_window("hud") {
-                    let _ = w.hide();
+        if state
+            .hud_creating
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            state.hud_pending_show.store(true, Ordering::SeqCst);
+            return;
+        }
+        let _guard = CreationGuard {
+            app: handle.clone(),
+            kind: CreationFlag::Hud,
+        };
+        state.hud_ready.store(false, Ordering::SeqCst);
+        state.hud_pending_show.store(true, Ordering::SeqCst);
+
+        let mut url = format!(
+            "index.html?mode=hud&name={}&os={}&local={}&kvm={}",
+            encode_query_component(&payload.name),
+            os_kind_str(payload.os),
+            if payload.is_local { "1" } else { "0" },
+            if payload.kvm_enabled { "1" } else { "0" },
+        );
+        if let Some(s) = payload.slot {
+            url.push_str(&format!("&slot={s}"));
+        }
+        #[cfg(target_os = "macos")]
+        url.push_str("&vibrancy=macos");
+
+        let builder = WebviewWindowBuilder::new(&handle, "hud", WebviewUrl::App(url.into()))
+            .title("MeshDesk HUD")
+            .inner_size(HUD_WIDTH, HUD_HEIGHT)
+            .position(x, y)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .focusable(false)
+            .skip_taskbar(true)
+            .transparent(true)
+            .shadow(cfg!(target_os = "macos"))
+            .theme(None)
+            .visible(false);
+
+        #[cfg(target_os = "macos")]
+        let builder = builder
+            .background_color(Color(0, 0, 0, 0))
+            .effects(
+                EffectsBuilder::new()
+                    .effects([Effect::LiquidGlassRegular, Effect::Popover])
+                    .state(EffectState::Active)
+                    .radius(24.0)
+                    .build(),
+            );
+
+        // IMPORTANT: Always build WebviewWindows directly on a worker thread,
+        // never inside `run_on_main_thread`, to avoid WebView2 COM STA deadlocks.
+        match builder.build() {
+            Ok(window) => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+                    let win = window.clone();
+                    let _ = window.run_on_main_thread(move || {
+                        apply_macos_rounded_corners_on_main(&win, 24.0);
+                    });
                 }
+                let _ = window.set_position(LogicalPosition::new(x, y));
+                let _ = window.set_ignore_cursor_events(true);
+
+                // Safety fallback reveal if the WebView takes unexpectedly long to emit `hud_ready`.
+                let app_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    let Some(st) = app_handle.try_state::<DesktopState>() else {
+                        return;
+                    };
+                    if st.hud_seq.load(Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    if st.hud_pending_show.swap(false, Ordering::SeqCst) {
+                        st.hud_ready.store(true, Ordering::SeqCst);
+                        let (fx, fy) = st
+                            .hud_anchor_pos
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .unwrap_or((x, y));
+                        let reveal_handle = app_handle.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            reveal_hud_window_blocking(&reveal_handle, fx, fy, seq);
+                        });
+                    }
+                });
             }
-        });
+            Err(error) => {
+                state.hud_pending_show.store(false, Ordering::SeqCst);
+                debug!(%error, "create HUD overlay window failed");
+            }
+        }
     });
 }
 
@@ -1537,15 +1695,18 @@ fn open_mini_window(app: &AppHandle, anchor: Option<Rect>) {
 }
 
 fn close_mini_window(app: &AppHandle) {
-    if let Some(state) = app.try_state::<DesktopState>() {
-        state.mini_visibility_seq.fetch_add(1, Ordering::SeqCst);
+    let closed_seq = if let Some(state) = app.try_state::<DesktopState>() {
+        let seq = state.mini_visibility_seq.fetch_add(1, Ordering::SeqCst) + 1;
         state.mini_pending_show.store(false, Ordering::SeqCst);
         state.mini_visible.store(false, Ordering::SeqCst);
         *state
             .mini_closed_at
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
-    }
+        seq
+    } else {
+        0
+    };
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(window) = handle.get_webview_window("mini") {
@@ -1554,6 +1715,37 @@ fn close_mini_window(app: &AppHandle) {
         }
     });
     schedule_memory_reclaim(app.clone());
+
+    // Keep the Mini webview warm briefly for rapid re-open, then destroy when idle
+    // so WebKit's WebContent/GPU/Networking XPC processes exit in lightweight mode.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let reclaim_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            let should_reclaim = reclaim_handle
+                .try_state::<DesktopState>()
+                .map(|st| {
+                    !st.quitting.load(Ordering::Relaxed)
+                        && !st.mini_visible.load(Ordering::SeqCst)
+                        && !st.mini_pending_show.load(Ordering::SeqCst)
+                        && st.mini_visibility_seq.load(Ordering::SeqCst) == closed_seq
+                })
+                .unwrap_or(false);
+            if should_reclaim {
+                if let Some(st) = reclaim_handle.try_state::<DesktopState>() {
+                    st.mini_ready.store(false, Ordering::SeqCst);
+                }
+                let destroy_handle = reclaim_handle.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(window) = destroy_handle.get_webview_window("mini") {
+                        let _ = window.destroy();
+                    }
+                });
+                schedule_memory_reclaim(reclaim_handle);
+            }
+        });
+    }
 }
 
 fn create_main_window(app: &AppHandle, url: String) -> tauri::Result<WebviewWindow> {
@@ -2334,6 +2526,34 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     init_tracing();
 
+    #[cfg(target_os = "macos")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--ui-window") {
+            ui_client::run_ui_subprocess();
+            return;
+        }
+        let start_lightweight = args
+            .iter()
+            .any(|a| a == "--lightweight" || a == "--minimized");
+        if ipc_proto::try_wakeup_existing_daemon(!start_lightweight) {
+            return;
+        }
+        daemon::run_macos_daemon(start_lightweight);
+        return;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    run_legacy_tauri();
+}
+
+pub(crate) fn app_context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn run_legacy_tauri() {
+
     #[cfg(target_os = "windows")]
     {
         if std::env::args().any(|arg| arg == "--elevated-relaunch") {
@@ -2433,12 +2653,16 @@ pub fn run() {
                 mini_visible: AtomicBool::new(false),
                 mini_ready: AtomicBool::new(false),
                 mini_pending_show: AtomicBool::new(false),
+                hud_ready: AtomicBool::new(false),
+                hud_pending_show: AtomicBool::new(false),
                 mini_creating: AtomicBool::new(false),
                 main_creating: AtomicBool::new(false),
                 hud_creating: AtomicBool::new(false),
                 mini_visibility_seq: AtomicU64::new(0),
                 main_visibility_seq: AtomicU64::new(0),
                 mini_anchor_pos: Mutex::new(None),
+                hud_anchor_pos: Mutex::new(None),
+                last_hud_payload: Mutex::new(None),
             });
             #[cfg(target_os = "windows")]
             {
@@ -2496,8 +2720,10 @@ pub fn run() {
             open_main_window,
             dismiss_mini_window,
             mini_ready,
+            hud_ready,
             set_mini_pinned,
             quit_app,
+            relaunch_app,
             get_runtime_stats,
             set_close_to_lightweight,
             set_autostart_enabled,
@@ -2506,7 +2732,7 @@ pub fn run() {
             relaunch_as_admin,
             reveal_path,
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building MeshDesk")
         .run(|app, event| match event {
             RunEvent::WindowEvent {

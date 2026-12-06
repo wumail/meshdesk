@@ -766,6 +766,7 @@ mod tests {
             placements: Vec::new(),
             edge_hysteresis_px: 12,
             hotkey_slots: slots_for_nodes(&nodes),
+            updated_at_ms: 0,
         };
         KvmController::with_platform(
             "mac".to_string(),
@@ -1042,6 +1043,7 @@ mod tests {
             placements: Vec::new(),
             edge_hysteresis_px: 12,
             hotkey_slots: slots_for_nodes(&nodes),
+            updated_at_ms: 0,
         };
         let mut c = KvmController::with_platform(
             "mac".to_string(),

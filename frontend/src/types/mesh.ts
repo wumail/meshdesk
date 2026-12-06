@@ -64,6 +64,8 @@ export interface TopologyConfig {
   edge_hysteresis_px: number;
   /** Maps slot 1..=9 (e.g. Opt+1..9) to a target NodeId. JSON keys are strings. */
   hotkey_slots: Record<number, NodeId>;
+  /** Monotonic last-write timestamp (ms) for LWW sync across offline peers. */
+  updated_at_ms?: number;
 }
 
 // ---------------------------------------------------------------------------

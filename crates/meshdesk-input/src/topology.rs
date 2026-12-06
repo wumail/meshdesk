@@ -368,7 +368,9 @@ impl TopologyRouter {
         }
 
         // Collect rects of nodes that already have an explicit placement.
-        let mut placed_rects: Vec<CanvasRect> = Vec::with_capacity(self.nodes.len());
+        // Track whether each placed node has verified display geometry (online or cached displays)
+        // so an offline peer with legacy empty displays never triggers a destructive layout reset.
+        let mut placed_rects: Vec<(CanvasRect, bool)> = Vec::with_capacity(self.nodes.len());
         let mut missing_nodes: Vec<&NodeInfo> = Vec::new();
         for node in &self.nodes {
             if let Some(p) = self
@@ -377,18 +379,23 @@ impl TopologyRouter {
                 .iter()
                 .find(|p| p.node_id == node.node_id)
             {
-                placed_rects.push(node_bounds_at(node, Some(p)));
+                let has_known_bounds =
+                    node.status == PeerStatus::Online || !node.displays.is_empty();
+                placed_rects.push((node_bounds_at(node, Some(p)), has_known_bounds));
             } else {
                 missing_nodes.push(node);
             }
         }
 
-        // If any two distinct placed nodes heavily overlap (>50% of the smaller
+        // If any two distinct online/known-bounds placed nodes heavily overlap (>50% of the smaller
         // node's area), re-lay out contiguously so edge crossing never deadlocks.
         for i in 0..placed_rects.len() {
             for j in (i + 1)..placed_rects.len() {
-                let a = placed_rects[i];
-                let b = placed_rects[j];
+                if !placed_rects[i].1 || !placed_rects[j].1 {
+                    continue;
+                }
+                let a = placed_rects[i].0;
+                let b = placed_rects[j].0;
                 let ox = overlap_len(a.x, a.right(), b.x, b.right()) as i64;
                 let oy = overlap_len(a.y, a.bottom(), b.y, b.bottom()) as i64;
                 if ox > 0 && oy > 0 {
@@ -408,7 +415,7 @@ impl TopologyRouter {
         if !missing_nodes.is_empty() {
             let mut next_x = placed_rects
                 .iter()
-                .map(|r| r.right())
+                .map(|(r, _)| r.right())
                 .max()
                 .unwrap_or(0);
             for node in missing_nodes {
@@ -915,6 +922,7 @@ mod tests {
             placements: Vec::new(),
             edge_hysteresis_px: 12,
             hotkey_slots: slots_for_nodes(&nodes),
+            updated_at_ms: 0,
         };
         TopologyRouter::new("mac".to_string(), nodes, config)
     }
@@ -1134,6 +1142,7 @@ mod tests {
             }],
             edge_hysteresis_px: 12,
             hotkey_slots: BTreeMap::new(),
+            updated_at_ms: 0,
         };
         let mut router = TopologyRouter::new("mac".to_string(), vec![mac.clone()], config);
         router.set_nodes(vec![mac, win]);
@@ -1172,5 +1181,54 @@ mod tests {
         assert_eq!(step.crossed_edge, Some(EdgeSide::Right));
         // Lands at least 24px inside local mac's right edge, well clear of edge-probe zone.
         assert!(step.cursor.0 <= mac.right() - 1 - 24);
+    }
+
+    #[test]
+    fn offline_peer_without_displays_does_not_reset_saved_layout() {
+        let mut offline_air = node("air", OsKind::MacOs, Vec::new(), false);
+        offline_air.status = PeerStatus::Offline;
+        let local_mini = node(
+            "mini",
+            OsKind::MacOs,
+            vec![display("mini-main", 0, 0, 2560, 1440, true)],
+            true,
+        );
+        let win = node(
+            "win",
+            OsKind::Windows,
+            vec![display("win-main", 0, 0, 3840, 2160, true)],
+            false,
+        );
+        // Saved while `air` was a 1440px laptop to the left of `mini`, and `win` on the right.
+        let config = TopologyConfig {
+            placements: vec![
+                NodePlacement {
+                    node_id: "air".into(),
+                    x: -1440,
+                    y: 0,
+                },
+                NodePlacement {
+                    node_id: "mini".into(),
+                    x: 0,
+                    y: 0,
+                },
+                NodePlacement {
+                    node_id: "win".into(),
+                    x: 2560,
+                    y: -360,
+                },
+            ],
+            edge_hysteresis_px: 12,
+            hotkey_slots: BTreeMap::new(),
+            updated_at_ms: 100,
+        };
+        let router = TopologyRouter::new(
+            "mini".into(),
+            vec![offline_air, local_mini, win],
+            config.clone(),
+        );
+        // Saved placements for mini and win must be preserved intact despite offline fallback overlap.
+        assert_eq!(router.node_bounds("mini"), Some(CanvasRect::new(0, 0, 2560, 1440)));
+        assert_eq!(router.node_bounds("win"), Some(CanvasRect::new(2560, -360, 3840, 2160)));
     }
 }

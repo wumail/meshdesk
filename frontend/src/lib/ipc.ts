@@ -272,6 +272,10 @@ export const api = {
     return isTauri ? invoke<void>("mini_ready") : Promise.resolve();
   },
 
+  hudReady(): Promise<void> {
+    return isTauri ? invoke<void>("hud_ready") : Promise.resolve();
+  },
+
   setMiniPinned(pinned: boolean): Promise<boolean> {
     return isTauri
       ? invoke<boolean>("set_mini_pinned", { pinned })

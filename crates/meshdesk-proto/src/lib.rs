@@ -94,6 +94,9 @@ pub struct TopologyConfig {
     pub edge_hysteresis_px: i32,
     /// Maps slot 1..=9 (e.g. Opt+1..9) to target NodeId
     pub hotkey_slots: BTreeMap<u8, NodeId>,
+    /// Monotonic last-write timestamp (ms since Unix epoch) for LWW sync across offline/reconnecting peers.
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 impl Default for TopologyConfig {
@@ -102,6 +105,7 @@ impl Default for TopologyConfig {
             placements: Vec::new(),
             edge_hysteresis_px: 12,
             hotkey_slots: BTreeMap::new(),
+            updated_at_ms: 0,
         }
     }
 }

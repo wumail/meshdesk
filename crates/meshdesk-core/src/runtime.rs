@@ -250,7 +250,7 @@ impl MeshRuntime {
                         addr: peer.addr.clone(),
                         control_port: peer.control_port,
                         input_port: peer.input_port,
-                        displays: Vec::new(),
+                        displays: peer.displays,
                         status: PeerStatus::Offline,
                         rtt_ms: None,
                         clipboard_mode,
@@ -558,6 +558,7 @@ impl MeshRuntime {
             control_port: peer_info.control_port,
             input_port: peer_info.input_port,
             cert_fingerprint: fingerprint.clone(),
+            displays: peer_info.displays.clone(),
         };
         self.inner.config.upsert_peer(trusted)?;
 
@@ -642,7 +643,9 @@ impl MeshRuntime {
         self.inner.lightweight_mode.load(Ordering::Relaxed)
     }
 
-    pub fn update_topology(&self, topology: TopologyConfig) -> Result<TopologyConfig> {
+    pub fn update_topology(&self, mut topology: TopologyConfig) -> Result<TopologyConfig> {
+        let current = self.inner.config.topology();
+        topology.updated_at_ms = now_ms().max(current.updated_at_ms.saturating_add(1));
         self.inner
             .config
             .set_topology(topology.clone())
@@ -1614,6 +1617,9 @@ impl RuntimeInner {
     ) {
         info.status = PeerStatus::Online;
         info.is_local = false;
+        let _ = self.config.update_peer_metadata(&info, Some(&addr));
+        let topology_to_sync = self.config.topology();
+        let sync_tx = tx.clone();
         {
             let mut peers = self
                 .peers
@@ -1629,12 +1635,20 @@ impl RuntimeInner {
                     high_tx: None,
                     conn_id: None,
                 });
+            if info.displays.is_empty() && !entry.info.displays.is_empty() {
+                info.displays = entry.info.displays.clone();
+            }
             entry.info = info;
             entry.addr = addr;
             entry.fingerprint = fingerprint;
             entry.tx = Some(tx);
             entry.high_tx = Some(high_tx);
             entry.conn_id = Some(conn_id);
+        }
+        if !topology_to_sync.placements.is_empty() {
+            let _ = sync_tx.send(MeshWireMessage::TopologySync {
+                topology: topology_to_sync,
+            });
         }
         self.emit_state();
     }
@@ -2377,6 +2391,7 @@ async fn handle_inbound(
                     control_port: info.control_port,
                     input_port: info.input_port,
                     cert_fingerprint: cert_fingerprint.clone(),
+                    displays: info.displays.clone(),
                 };
                 if let Err(error) = inner.config.upsert_peer(trusted) {
                     tracing::warn!("failed to persist paired peer: {error}");
@@ -2856,7 +2871,7 @@ async fn handle_wire(
         }
         MeshWireMessage::NodeInfoUpdate { node } => {
             if source == Some(node.node_id.as_str()) {
-                let mut updated = false;
+                let mut updated_info = None;
                 {
                     let mut peers = inner
                         .peers
@@ -2865,22 +2880,41 @@ async fn handle_wire(
                     if let Some(entry) = peers.get_mut(&node.node_id) {
                         entry.info.name = node.name;
                         entry.info.role = node.role;
-                        entry.info.displays = node.displays;
+                        if !node.displays.is_empty() {
+                            entry.info.displays = node.displays;
+                        }
                         entry.info.is_elevated = node.is_elevated;
                         entry.info.has_accessibility = node.has_accessibility;
-                        updated = true;
+                        updated_info = Some(entry.info.clone());
                     }
                 }
-                if updated {
+                if let Some(info) = updated_info {
+                    let _ = inner.config.update_peer_metadata(&info, None);
                     inner.emit_state();
                 }
             }
         }
         MeshWireMessage::TopologySync { topology } => {
-            if let Err(error) = inner.config.set_topology(topology) {
-                tracing::warn!("failed to persist synced topology: {error}");
+            let current = inner.config.topology();
+            let should_apply = if topology == current {
+                false
+            } else if current.placements.is_empty() {
+                !topology.placements.is_empty()
+            } else if topology.updated_at_ms > 0 && current.updated_at_ms > 0 {
+                topology.updated_at_ms > current.updated_at_ms
+            } else if topology.updated_at_ms > 0 && current.updated_at_ms == 0 {
+                true
+            } else if topology.updated_at_ms == 0 && current.updated_at_ms > 0 {
+                false
+            } else {
+                true
+            };
+            if should_apply {
+                if let Err(error) = inner.config.set_topology(topology) {
+                    tracing::warn!("failed to persist synced topology: {error}");
+                }
+                inner.emit_state();
             }
-            inner.emit_state();
         }
         MeshWireMessage::ClipboardPush { item } => {
             let origin = source.unwrap_or(&item.origin_node);

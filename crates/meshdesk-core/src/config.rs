@@ -7,7 +7,8 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use meshdesk_proto::{
-    ClipboardSyncMode, CustomTaskSpec, NodeId, NodeRole, OsKind, RemapMatrixConfig, TopologyConfig,
+    ClipboardSyncMode, CustomTaskSpec, DisplayRect, NodeId, NodeInfo, NodeRole, OsKind,
+    RemapMatrixConfig, TopologyConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,7 +29,7 @@ pub struct MeshConfigOptions {
 
 /// A peer that has completed the pairing handshake and is pinned by
 /// certificate fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrustedPeer {
     pub node_id: NodeId,
     pub name: String,
@@ -38,6 +39,9 @@ pub struct TrustedPeer {
     pub control_port: u16,
     pub input_port: u16,
     pub cert_fingerprint: String,
+    /// Cached display layout from the peer's last online session so offline nodes retain real geometry.
+    #[serde(default)]
+    pub displays: Vec<DisplayRect>,
 }
 
 /// Persistent desktop shell & ergonomics preferences.
@@ -211,12 +215,55 @@ impl ConfigStore {
                 .iter_mut()
                 .find(|existing| existing.node_id == peer.node_id)
             {
-                *existing = peer;
+                let mut merged = peer;
+                if merged.displays.is_empty() && !existing.displays.is_empty() {
+                    merged.displays = existing.displays.clone();
+                }
+                *existing = merged;
             } else {
                 config.trusted_peers.push(peer);
             }
         }
         self.persist()
+    }
+
+    /// Persist refreshed runtime metadata (name, role, address, displays) for an existing trusted peer.
+    pub fn update_peer_metadata(&self, info: &NodeInfo, addr: Option<&str>) -> Result<bool> {
+        let changed = {
+            let mut config = self.lock();
+            if let Some(existing) = config
+                .trusted_peers
+                .iter_mut()
+                .find(|existing| existing.node_id == info.node_id)
+            {
+                let mut dirty = false;
+                if !info.name.trim().is_empty() && existing.name != info.name {
+                    existing.name = info.name.clone();
+                    dirty = true;
+                }
+                if existing.role != info.role {
+                    existing.role = info.role;
+                    dirty = true;
+                }
+                if let Some(new_addr) = addr {
+                    if !new_addr.trim().is_empty() && existing.addr != new_addr {
+                        existing.addr = new_addr.to_string();
+                        dirty = true;
+                    }
+                }
+                if !info.displays.is_empty() && existing.displays != info.displays {
+                    existing.displays = info.displays.clone();
+                    dirty = true;
+                }
+                dirty
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.persist()?;
+        }
+        Ok(changed)
     }
 
     pub fn remove_peer(&self, node_id: &str) -> Result<()> {
@@ -385,6 +432,7 @@ mod tests {
                 control_port: 1234,
                 input_port: 1235,
                 cert_fingerprint: "abc".into(),
+                displays: Vec::new(),
             })
             .expect("upsert");
         store

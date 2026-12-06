@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowRight, ShieldAlert } from "lucide-react";
 import "../mini/mini.css";
 import { OsIcon } from "../components/NodeVisuals";
-import { isTauri } from "../lib/ipc";
+import { api, isTauri } from "../lib/ipc";
 import type { OsKind } from "../types/mesh";
 
 interface HudPayload {
@@ -34,6 +34,7 @@ function initialHudState(): HudPayload {
 
 export default function HudApp() {
   const [hud, setHud] = useState<HudPayload>(initialHudState);
+  const readySentRef = useRef(false);
 
   useEffect(() => {
     document.title = "MeshDesk HUD";
@@ -56,6 +57,24 @@ export default function HudApp() {
     return () => {
       cancelled = true;
       unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (readySentRef.current) return;
+    readySentRef.current = true;
+    let cancelled = false;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      window.requestAnimationFrame(() => {
+        if (!cancelled) {
+          void api.hudReady();
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(raf1);
     };
   }, []);
 

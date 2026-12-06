@@ -142,38 +142,73 @@ function normalizePlacements(
   saved: NodePlacement[],
 ): { map: Record<string, Point>; autoCorrected: boolean } {
   if (nodes.length === 0) return { map: {}, autoCorrected: false };
-  const map: Record<string, Point> = {};
-  let missing = false;
-  for (const node of nodes) {
-    const found = saved.find((item) => item.node_id === node.node_id);
-    if (!found) {
-      missing = true;
-    } else {
-      map[node.node_id] = { x: found.x, y: found.y };
-    }
-  }
-  if (missing || saved.length === 0) {
-    return { map: computeContiguousAutoLayout(nodes), autoCorrected: saved.length > 0 };
+  if (saved.length === 0) {
+    return { map: computeContiguousAutoLayout(nodes), autoCorrected: false };
   }
 
-  // Upgrade legacy small CSS-pixel layouts where actual display rects heavily overlap.
-  const rects = nodes.map((node) => nodeWorldRect(node, map[node.node_id]));
+  const map: Record<string, Point> = {};
+  const placedNodes: NodeInfo[] = [];
+  const missingNodes: NodeInfo[] = [];
+
+  for (const node of nodes) {
+    const found = saved.find((item) => item.node_id === node.node_id);
+    if (found) {
+      map[node.node_id] = { x: found.x, y: found.y };
+      placedNodes.push(node);
+    } else {
+      missingNodes.push(node);
+    }
+  }
+
+  if (placedNodes.length === 0) {
+    return { map: computeContiguousAutoLayout(nodes), autoCorrected: true };
+  }
+
+  // Only upgrade legacy small CSS-pixel layouts when two nodes with verified
+  // display geometry (online or cached displays) heavily overlap (>50% of the
+  // smaller node's area). Never let an offline node without display data wipe
+  // a user-saved layout.
+  const verifiedRects = placedNodes
+    .filter((node) => node.status === "online" || node.displays.length > 0)
+    .map((node) => nodeWorldRect(node, map[node.node_id]));
   let heavyOverlap = false;
-  for (let i = 0; i < rects.length && !heavyOverlap; i += 1) {
-    for (let j = i + 1; j < rects.length; j += 1) {
-      const a = rects[i];
-      const b = rects[j];
+  for (let i = 0; i < verifiedRects.length && !heavyOverlap; i += 1) {
+    for (let j = i + 1; j < verifiedRects.length; j += 1) {
+      const a = verifiedRects[i];
+      const b = verifiedRects[j];
       const ox = Math.min(a.right, b.right) - Math.max(a.x, b.x);
       const oy = Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y);
-      if (ox > 180 && oy > 180) {
-        heavyOverlap = true;
-        break;
+      if (ox > 0 && oy > 0) {
+        const minArea = Math.max(1, Math.min(a.width * a.height, b.width * b.height));
+        if (ox * oy * 2 > minArea) {
+          heavyOverlap = true;
+          break;
+        }
       }
     }
   }
   if (heavyOverlap) {
     return { map: computeContiguousAutoLayout(nodes), autoCorrected: true };
   }
+
+  // Preserve all existing placements and append only newly paired/missing nodes
+  // contiguously to the right of the rightmost placed node.
+  if (missingNodes.length > 0) {
+    let nextX = Math.max(
+      0,
+      ...placedNodes.map((node) => nodeWorldRect(node, map[node.node_id]).right),
+    );
+    for (const node of missingNodes) {
+      const local = getNodeLocalBounds(node);
+      map[node.node_id] = {
+        x: Math.round(nextX - local.minX),
+        y: Math.round(-local.minY),
+      };
+      nextX += local.width;
+    }
+    return { map, autoCorrected: true };
+  }
+
   return { map, autoCorrected: false };
 }
 
@@ -218,6 +253,10 @@ export function TopologyCanvasPage({ onOpenTerminal }: DesktopPageProps) {
   const placementKey = snapshot?.topology.placements
     .map((placement) => `${placement.node_id}:${placement.x}:${placement.y}`)
     .join("|");
+  const nodeIdsKey = nodes.map((n) => n.node_id).join("|");
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const lastAppliedPlacementKeyRef = useRef<string | undefined>(placementKey);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -236,6 +275,32 @@ export function TopologyCanvasPage({ onOpenTerminal }: DesktopPageProps) {
 
   useEffect(() => {
     if (!snapshot) return;
+    const placementChanged = placementKey !== lastAppliedPlacementKeyRef.current;
+    lastAppliedPlacementKeyRef.current = placementKey;
+    if (!placementChanged && dirtyRef.current) {
+      // Preserve in-progress unsaved drags when background peers connect/disconnect.
+      setPositions((prev) => {
+        const missing = snapshot.nodes.filter((n) => !prev[n.node_id]);
+        if (missing.length === 0) return prev;
+        const next = { ...prev };
+        let nextX = Math.max(
+          0,
+          ...snapshot.nodes
+            .filter((n) => prev[n.node_id])
+            .map((n) => nodeWorldRect(n, prev[n.node_id]).right),
+        );
+        for (const node of missing) {
+          const local = getNodeLocalBounds(node);
+          next[node.node_id] = {
+            x: Math.round(nextX - local.minX),
+            y: Math.round(-local.minY),
+          };
+          nextX += local.width;
+        }
+        return next;
+      });
+      return;
+    }
     const { map, autoCorrected } = normalizePlacements(
       snapshot.nodes,
       snapshot.topology.placements,
@@ -246,7 +311,7 @@ export function TopologyCanvasPage({ onOpenTerminal }: DesktopPageProps) {
     setPan({ x: 0, y: 0 });
     setDirty(autoCorrected);
     setHysteresisDraft(snapshot.topology.edge_hysteresis_px);
-  }, [placementKey, snapshot?.nodes.length]);
+  }, [placementKey, nodeIdsKey]);
 
   const activeBounds = useMemo(
     () => cameraBounds ?? computeUnionBounds(nodes, positions),
@@ -254,10 +319,10 @@ export function TopologyCanvasPage({ onOpenTerminal }: DesktopPageProps) {
   );
 
   const fitScale = useMemo(() => {
-    const padX = 280;
-    const padY = 180;
-    const availW = Math.max(240, viewportSize.width - padX);
-    const availH = Math.max(200, viewportSize.height - padY);
+    const padX = 128;
+    const padY = 148;
+    const availW = Math.max(280, viewportSize.width - padX);
+    const availH = Math.max(220, viewportSize.height - padY);
     return clamp(Math.min(availW / activeBounds.width, availH / activeBounds.height), 0.035, 0.24);
   }, [activeBounds.width, activeBounds.height, viewportSize.width, viewportSize.height]);
 
@@ -482,6 +547,111 @@ export function TopologyCanvasPage({ onOpenTerminal }: DesktopPageProps) {
       });
   }, [crossingSeams, nodes, positions, snapshot]);
 
+  // Precompute screen-space node geometries and collision-free nameplate positions
+  // so floating device pills never overlap each other or neighboring monitor boxes.
+  const renderedNodes = useMemo(() => {
+    const items = nodes.map((node) => {
+      const localBounds = getNodeLocalBounds(node);
+      const placement = positions[node.node_id] ?? { x: 0, y: 0 };
+      const worldBox = nodeWorldRect(node, placement);
+      const topLeft = worldToScreen(worldBox.x, worldBox.y);
+      const isHeadless = node.role === "headless";
+      const hasUnknownDisplays = !isHeadless && node.displays.length === 0;
+      const boxW =
+        isHeadless || hasUnknownDisplays
+          ? Math.max(112, worldBox.width * scale)
+          : Math.max(84, worldBox.width * scale);
+      const boxH =
+        isHeadless || hasUnknownDisplays
+          ? Math.max(64, worldBox.height * scale)
+          : Math.max(52, worldBox.height * scale);
+      return {
+        node,
+        localBounds,
+        worldBox,
+        topLeft,
+        isHeadless,
+        hasUnknownDisplays,
+        boxW,
+        boxH,
+      };
+    });
+
+    const pillHeight = 24;
+    const pillGap = 7;
+    const tierStep = 28;
+    const intersectsAnyBox = (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      ignoreId: string,
+    ) =>
+      items.some((other) => {
+        if (other.node.node_id === ignoreId) return false;
+        const ox1 = other.topLeft.x - 2;
+        const oy1 = other.topLeft.y - 2;
+        const ox2 = other.topLeft.x + other.boxW + 2;
+        const oy2 = other.topLeft.y + other.boxH + 2;
+        return x1 < ox2 && x2 > ox1 && y1 < oy2 && y2 > oy1;
+      });
+
+    const layoutMeta: Record<
+      string,
+      { side: "above" | "below"; tier: number; maxWidth: number }
+    > = {};
+    const placedPills: Array<{
+      side: "above" | "below";
+      x1: number;
+      x2: number;
+      y: number;
+      tier: number;
+    }> = [];
+
+    const ordered = [...items].sort((a, b) => a.topLeft.x - b.topLeft.x || a.topLeft.y - b.topLeft.y);
+    for (const item of ordered) {
+      const maxWidth = Math.max(96, Math.floor(item.boxW - 6));
+      const cx = item.topLeft.x + item.boxW / 2;
+      const x1 = cx - maxWidth / 2;
+      const x2 = cx + maxWidth / 2;
+
+      const aboveY = item.topLeft.y - pillGap - pillHeight;
+      const belowY = item.topLeft.y + item.boxH + pillGap;
+      const aboveBlocked = intersectsAnyBox(x1, aboveY, x2, aboveY + pillHeight, item.node.node_id);
+      const belowBlocked = intersectsAnyBox(x1, belowY, x2, belowY + pillHeight, item.node.node_id);
+      const side: "above" | "below" = aboveBlocked && !belowBlocked ? "below" : "above";
+      const baseY = side === "above" ? aboveY : belowY;
+
+      let tier = 0;
+      while (tier < 3) {
+        const y = side === "above" ? baseY - tier * tierStep : baseY + tier * tierStep;
+        const collidesPill = placedPills.some(
+          (other) =>
+            other.side === side &&
+            Math.abs(other.y - y) < pillHeight + 2 &&
+            x1 - 4 < other.x2 &&
+            x2 + 4 > other.x1,
+        );
+        if (!collidesPill) {
+          placedPills.push({ side, x1, x2, y, tier });
+          break;
+        }
+        tier += 1;
+      }
+
+      layoutMeta[item.node.node_id] = { side, tier, maxWidth };
+    }
+
+    return items.map((item) => ({
+      ...item,
+      nameplate: layoutMeta[item.node.node_id] ?? {
+        side: "above" as const,
+        tier: 0,
+        maxWidth: Math.max(96, Math.floor(item.boxW - 6)),
+      },
+    }));
+  }, [nodes, positions, scale, worldToScreen]);
+
   if (!snapshot) return null;
 
   const local = nodes.find((node) => node.node_id === snapshot.local_node_id);
@@ -522,15 +692,25 @@ export function TopologyCanvasPage({ onOpenTerminal }: DesktopPageProps) {
     });
   };
 
-  const buildTopology = (overrideHysteresis?: number): TopologyConfig => ({
-    placements: nodes.map((node) => ({
-      node_id: node.node_id,
-      x: Math.round(positions[node.node_id]?.x ?? 0),
-      y: Math.round(positions[node.node_id]?.y ?? 0),
-    })),
-    edge_hysteresis_px: overrideHysteresis ?? snapshot.topology.edge_hysteresis_px,
-    hotkey_slots: snapshot.topology.hotkey_slots,
-  });
+  const buildTopology = (overrideHysteresis?: number): TopologyConfig => {
+    const merged = new Map<string, NodePlacement>();
+    for (const existing of snapshot.topology.placements) {
+      merged.set(existing.node_id, existing);
+    }
+    for (const node of nodes) {
+      merged.set(node.node_id, {
+        node_id: node.node_id,
+        x: Math.round(positions[node.node_id]?.x ?? 0),
+        y: Math.round(positions[node.node_id]?.y ?? 0),
+      });
+    }
+    return {
+      placements: Array.from(merged.values()),
+      edge_hysteresis_px: overrideHysteresis ?? snapshot.topology.edge_hysteresis_px,
+      hotkey_slots: snapshot.topology.hotkey_slots,
+      updated_at_ms: snapshot.topology.updated_at_ms,
+    };
+  };
 
   const saveLayout = async () => {
     const saved = await execute(() => api.updateTopology(buildTopology()), {
@@ -747,189 +927,233 @@ export function TopologyCanvasPage({ onOpenTerminal }: DesktopPageProps) {
           </svg>
 
           {/* Proportional device clusters */}
-          {nodes.map((node) => {
-            const localBounds = getNodeLocalBounds(node);
-            const placement = positions[node.node_id] ?? { x: 0, y: 0 };
-            const worldBox = nodeWorldRect(node, placement);
-            const topLeft = worldToScreen(worldBox.x, worldBox.y);
-            const isFocused = snapshot.focused_node_id === node.node_id;
-            const isSelected = selectedNodeId === node.node_id;
-            const isDragging = drag?.mode === "node" && drag.nodeId === node.node_id;
-            const slot = Object.entries(snapshot.topology.hotkey_slots).find(
-              ([, id]) => id === node.node_id,
-            )?.[0];
-            const isHeadless = node.role === "headless" || node.displays.length === 0;
-            const boxW = isHeadless
-              ? Math.max(148, worldBox.width * scale)
-              : Math.max(84, worldBox.width * scale);
-            const boxH = isHeadless
-              ? Math.max(72, worldBox.height * scale)
-              : Math.max(52, worldBox.height * scale);
+          {renderedNodes.map(
+            ({
+              node,
+              localBounds,
+              topLeft,
+              isHeadless,
+              hasUnknownDisplays,
+              boxW,
+              boxH,
+              nameplate,
+            }) => {
+              const isFocused = snapshot.focused_node_id === node.node_id;
+              const isSelected = selectedNodeId === node.node_id;
+              const isDragging = drag?.mode === "node" && drag.nodeId === node.node_id;
+              const slot = Object.entries(snapshot.topology.hotkey_slots).find(
+                ([, id]) => id === node.node_id,
+              )?.[0];
+              const statusSuffix = node.is_local
+                ? ""
+                : node.rtt_ms != null
+                  ? `${node.rtt_ms.toFixed(1)}ms`
+                  : statusLabel(node.status);
+              const pillOffsetPx = 7 + nameplate.tier * 28;
+              const compactMeta = nameplate.maxWidth < 138;
+              const tooltipTitle = [
+                node.name,
+                node.is_local ? "本机" : statusSuffix,
+                slot ? `⌥${slot}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
 
-            return (
-              <div
-                key={node.node_id}
-                onPointerDown={(event) => startNodeDrag(event, node)}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setSelectedNodeId(node.node_id);
-                }}
-                onDoubleClick={(event) => {
-                  event.stopPropagation();
-                  onOpenTerminal(node.node_id);
-                }}
-                style={{
-                  left: topLeft.x,
-                  top: topLeft.y,
-                  width: boxW,
-                  height: boxH,
-                }}
-                className={cn(
-                  "absolute z-20 select-none touch-none",
-                  isDragging ? "cursor-grabbing z-30" : "cursor-grab",
-                  node.status === "isolated" && "opacity-70",
-                )}
-              >
-                {/* Floating device nameplate above cluster */}
+              return (
                 <div
+                  key={node.node_id}
+                  onPointerDown={(event) => startNodeDrag(event, node)}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setSelectedNodeId(node.node_id);
+                  }}
+                  onDoubleClick={(event) => {
+                    event.stopPropagation();
+                    onOpenTerminal(node.node_id);
+                  }}
+                  style={{
+                    left: topLeft.x,
+                    top: topLeft.y,
+                    width: boxW,
+                    height: boxH,
+                  }}
                   className={cn(
-                    "absolute bottom-full left-0 mb-2 flex w-max max-w-[260px] items-center gap-1.5 rounded-full border px-2 py-1 shadow-lg backdrop-blur-md transition",
-                    isFocused && snapshot.kvm_enabled
-                      ? "border-emerald-400/45 bg-[#10201b]/90 text-emerald-100"
-                      : isSelected
-                        ? "border-blue-400/50 bg-[#151e2e]/95 text-white"
-                        : "border-white/12 bg-[#161a22]/90 text-slate-200",
+                    "group absolute z-20 select-none touch-none hover:z-30",
+                    isDragging ? "cursor-grabbing z-40" : isSelected ? "cursor-grab z-30" : "cursor-grab",
+                    node.status === "isolated" && "opacity-70",
                   )}
                 >
-                  <OsIcon
-                    os={node.os}
-                    size={12}
-                    className={
-                      isFocused && snapshot.kvm_enabled
-                        ? "text-emerald-300"
-                        : isSelected
-                          ? "text-blue-300"
-                          : "text-[#8f97a6]"
-                    }
-                  />
-                  <span className="truncate text-[11.5px] font-semibold">{node.name}</span>
-                  {node.is_local ? (
-                    <span className="rounded bg-white/10 px-1 py-0.5 text-[10px] leading-none text-slate-200">
-                      本机
-                    </span>
-                  ) : null}
-                  {slot ? (
-                    <span className="mono rounded border border-white/12 bg-black/30 px-1 py-0.5 text-[10px] leading-none text-[#a3aab8]">
-                      ⌥{slot}
-                    </span>
-                  ) : null}
-                  <span className="mono text-[10.5px] text-[#8f97a6]">
-                    {node.is_local
-                      ? ""
-                      : node.rtt_ms != null
-                        ? `${node.rtt_ms.toFixed(1)}ms`
-                        : statusLabel(node.status)}
-                  </span>
-                </div>
-
-                {/* Headless chassis vs multi-display proportional cluster */}
-                {isHeadless ? (
+                  {/* Floating device nameplate (width-clamped & collision-staggered) */}
                   <div
+                    title={tooltipTitle}
+                    style={{
+                      maxWidth: nameplate.maxWidth,
+                      ...(nameplate.side === "above"
+                        ? { bottom: `calc(100% + ${pillOffsetPx}px)` }
+                        : { top: `calc(100% + ${pillOffsetPx}px)` }),
+                    }}
                     className={cn(
-                      "flex h-full w-full flex-col justify-between overflow-hidden rounded-[9px] border p-2.5 shadow-2xl transition",
+                      "absolute left-1/2 -translate-x-1/2 flex w-max items-center gap-1 rounded-full border px-2 py-0.5 shadow-lg backdrop-blur-md transition group-hover:z-40 group-hover:!max-w-[280px]",
                       isFocused && snapshot.kvm_enabled
-                        ? "border-emerald-400/65 bg-gradient-to-b from-[#172220] to-[#0f1415] ring-2 ring-emerald-500/20"
+                        ? "border-emerald-400/45 bg-[#10201b]/95 text-emerald-100"
                         : isSelected
-                          ? "border-blue-400/75 bg-gradient-to-b from-[#1a202d] to-[#11151d] ring-2 ring-blue-500/20"
-                          : "border-white/15 bg-gradient-to-b from-[#181c24] to-[#11141a] hover:border-white/25",
+                          ? "border-blue-400/50 bg-[#151e2e]/95 text-white"
+                          : "border-white/12 bg-[#161a22]/92 text-slate-200",
                     )}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="mono flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-[#8f97a6]">
-                        <Server size={11} className="text-amber-400" />
-                        Headless
+                    <OsIcon
+                      os={node.os}
+                      size={11}
+                      className={cn(
+                        "shrink-0",
+                        isFocused && snapshot.kvm_enabled
+                          ? "text-emerald-300"
+                          : isSelected
+                            ? "text-blue-300"
+                            : "text-[#8f97a6]",
+                      )}
+                    />
+                    <span className="min-w-0 truncate text-[11px] font-semibold leading-tight">
+                      {node.name}
+                    </span>
+                    {node.is_local && !compactMeta ? (
+                      <span className="shrink-0 rounded bg-white/10 px-1 py-0.5 text-[9.5px] leading-none text-slate-200">
+                        本机
                       </span>
-                      <StatusDot status={node.status} />
-                    </div>
-
-                    <div className="my-auto space-y-1 opacity-55">
-                      <div className="h-1 w-full rounded-full bg-white/[0.06]" />
-                      <div className="h-1 w-4/5 rounded-full bg-white/[0.05]" />
-                    </div>
-
-                    <div className="mono flex items-center justify-between gap-1 text-[10px] text-[#8f97a6]">
-                      <span className="truncate">{node.addr}</span>
-                      <span className={node.ssh_enabled ? "text-emerald-300" : "text-[#727a8a]"}>
-                        {node.ssh_enabled ? "SSH" : osLabel(node.os)}
+                    ) : null}
+                    {slot && !compactMeta ? (
+                      <span className="mono shrink-0 rounded border border-white/12 bg-black/30 px-1 py-0.5 text-[9.5px] leading-none text-[#a3aab8]">
+                        ⌥{slot}
                       </span>
-                    </div>
+                    ) : null}
+                    {statusSuffix ? (
+                      <span className="mono shrink-0 text-[10px] text-[#8f97a6]">
+                        {statusSuffix}
+                      </span>
+                    ) : null}
                   </div>
-                ) : (
-                  localBounds.displays.map((display) => {
-                    const dl = (display.x - localBounds.minX) * scale;
-                    const dt = (display.y - localBounds.minY) * scale;
-                    const dw = Math.max(44, display.width * scale);
-                    const dh = Math.max(32, display.height * scale);
-                    const showMeta = dw >= 76 && dh >= 48;
 
-                    return (
-                      <div
-                        key={display.id}
-                        style={{ left: dl, top: dt, width: dw, height: dh }}
-                        className={cn(
-                          "absolute flex flex-col overflow-hidden rounded-[7px] border shadow-[0_14px_34px_rgba(0,0,0,0.5)] transition",
-                          isFocused && snapshot.kvm_enabled
-                            ? "border-emerald-400/75 bg-gradient-to-b from-[#172824] via-[#111c1a] to-[#0c1211] shadow-[0_0_0_1px_rgba(16,185,129,0.28),0_14px_34px_rgba(0,0,0,0.55)]"
-                            : isSelected
-                              ? "border-blue-400/80 bg-gradient-to-b from-[#1b2436] via-[#141a26] to-[#0e121a] shadow-[0_0_0_1px_rgba(59,130,246,0.32),0_14px_34px_rgba(0,0,0,0.55)]"
-                              : display.primary
-                                ? "border-white/20 bg-gradient-to-b from-[#1a202c] via-[#131720] to-[#0e1118] hover:border-white/35"
-                                : "border-white/14 bg-gradient-to-b from-[#161a24] via-[#11151d] to-[#0d1016] hover:border-white/28",
-                        )}
-                      >
-                        {/* Subtle OS menu strip */}
+                  {/* Headless chassis vs offline desktop placeholder vs multi-display cluster */}
+                  {isHeadless ? (
+                    <div
+                      className={cn(
+                        "flex h-full w-full flex-col justify-between overflow-hidden rounded-[9px] border p-2.5 shadow-2xl transition",
+                        isFocused && snapshot.kvm_enabled
+                          ? "border-emerald-400/65 bg-gradient-to-b from-[#172220] to-[#0f1415] ring-2 ring-emerald-500/20"
+                          : isSelected
+                            ? "border-blue-400/75 bg-gradient-to-b from-[#1a202d] to-[#11151d] ring-2 ring-blue-500/20"
+                            : "border-white/15 bg-gradient-to-b from-[#181c24] to-[#11141a] hover:border-white/25",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="mono flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-[#8f97a6]">
+                          <Server size={11} className="text-amber-400" />
+                          Headless
+                        </span>
+                        <StatusDot status={node.status} />
+                      </div>
+
+                      <div className="my-auto space-y-1 opacity-55">
+                        <div className="h-1 w-full rounded-full bg-white/[0.06]" />
+                        <div className="h-1 w-4/5 rounded-full bg-white/[0.05]" />
+                      </div>
+
+                      <div className="mono flex items-center justify-between gap-1 text-[10px] text-[#8f97a6]">
+                        <span className="truncate">{node.addr}</span>
+                        <span className={node.ssh_enabled ? "text-emerald-300" : "text-[#727a8a]"}>
+                          {node.ssh_enabled ? "SSH" : osLabel(node.os)}
+                        </span>
+                      </div>
+                    </div>
+                  ) : hasUnknownDisplays ? (
+                    <div
+                      className={cn(
+                        "flex h-full w-full flex-col justify-between overflow-hidden rounded-[7px] border border-dashed p-2 shadow-[0_14px_34px_rgba(0,0,0,0.45)] transition",
+                        isSelected
+                          ? "border-blue-400/75 bg-gradient-to-b from-[#1a202d]/90 to-[#11151d]/90 ring-2 ring-blue-500/20"
+                          : "border-white/20 bg-gradient-to-b from-[#161a24]/85 to-[#0e1118]/85 hover:border-white/35",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="mono text-[9.5px] text-[#8f97a6]">{osLabel(node.os)}</span>
+                        <StatusDot status={node.status} />
+                      </div>
+                      <div className="my-auto flex flex-col items-center justify-center text-center">
+                        <Monitor size={13} className="text-[#727a8a]" />
+                        <span className="mono mt-1 text-[9.5px] text-[#7d8696]">
+                          离线 · 上线后同步分辨率
+                        </span>
+                      </div>
+                      <span className="mono truncate text-[9.5px] text-[#6d7686]">{node.addr}</span>
+                    </div>
+                  ) : (
+                    localBounds.displays.map((display) => {
+                      const dl = (display.x - localBounds.minX) * scale;
+                      const dt = (display.y - localBounds.minY) * scale;
+                      const dw = Math.max(44, display.width * scale);
+                      const dh = Math.max(32, display.height * scale);
+                      const showMeta = dw >= 76 && dh >= 48;
+
+                      return (
                         <div
+                          key={display.id}
+                          style={{ left: dl, top: dt, width: dw, height: dh }}
                           className={cn(
-                            "flex h-[6px] w-full shrink-0 items-center justify-between px-1.5",
-                            display.primary ? "bg-white/[0.06]" : "bg-white/[0.03]",
+                            "absolute flex flex-col overflow-hidden rounded-[7px] border shadow-[0_14px_34px_rgba(0,0,0,0.5)] transition",
+                            node.status === "offline" && "border-dashed opacity-70",
+                            isFocused && snapshot.kvm_enabled
+                              ? "border-emerald-400/75 bg-gradient-to-b from-[#172824] via-[#111c1a] to-[#0c1211] shadow-[0_0_0_1px_rgba(16,185,129,0.28),0_14px_34px_rgba(0,0,0,0.55)]"
+                              : isSelected
+                                ? "border-blue-400/80 bg-gradient-to-b from-[#1b2436] via-[#141a26] to-[#0e121a] shadow-[0_0_0_1px_rgba(59,130,246,0.32),0_14px_34px_rgba(0,0,0,0.55)]"
+                                : display.primary
+                                  ? "border-white/20 bg-gradient-to-b from-[#1a202c] via-[#131720] to-[#0e1118] hover:border-white/35"
+                                  : "border-white/14 bg-gradient-to-b from-[#161a24] via-[#11151d] to-[#0d1016] hover:border-white/28",
                           )}
                         >
-                          <span className="flex items-center gap-0.5">
-                            <span className="h-[2.5px] w-[2.5px] rounded-full bg-white/30" />
-                            <span className="h-[2.5px] w-[2.5px] rounded-full bg-white/20" />
-                          </span>
-                          {display.primary ? (
-                            <span className="h-[2px] w-4 rounded-full bg-blue-400/50" />
-                          ) : null}
-                        </div>
+                          {/* Subtle OS menu strip */}
+                          <div
+                            className={cn(
+                              "flex h-[6px] w-full shrink-0 items-center justify-between px-1.5",
+                              display.primary ? "bg-white/[0.06]" : "bg-white/[0.03]",
+                            )}
+                          >
+                            <span className="flex items-center gap-0.5">
+                              <span className="h-[2.5px] w-[2.5px] rounded-full bg-white/30" />
+                              <span className="h-[2.5px] w-[2.5px] rounded-full bg-white/20" />
+                            </span>
+                            {display.primary ? (
+                              <span className="h-[2px] w-4 rounded-full bg-blue-400/50" />
+                            ) : null}
+                          </div>
 
-                        {/* Screen label */}
-                        <div className="flex flex-1 flex-col items-center justify-center px-1.5 text-center">
-                          {showMeta ? (
-                            <>
-                              <span className="mono text-[11px] font-semibold tracking-tight text-slate-100">
-                                {display.width}×{display.height}
-                              </span>
-                              <span className="mono mt-0.5 flex items-center gap-1 text-[10px] text-[#8f97a6]">
-                                {display.scale !== 1 ? `@${display.scale}x` : "1x"}
-                                {display.primary ? (
-                                  <span className="rounded bg-blue-500/20 px-1 text-[9.5px] text-blue-200">
-                                    主屏
-                                  </span>
-                                ) : null}
-                              </span>
-                            </>
-                          ) : (
-                            <Monitor size={12} className="text-[#8f97a6]" />
-                          )}
+                          {/* Screen label */}
+                          <div className="flex flex-1 flex-col items-center justify-center px-1.5 text-center">
+                            {showMeta ? (
+                              <>
+                                <span className="mono text-[11px] font-semibold tracking-tight text-slate-100">
+                                  {display.width}×{display.height}
+                                </span>
+                                <span className="mono mt-0.5 flex items-center gap-1 text-[10px] text-[#8f97a6]">
+                                  {display.scale !== 1 ? `@${display.scale}x` : "1x"}
+                                  {display.primary ? (
+                                    <span className="rounded bg-blue-500/20 px-1 text-[9.5px] text-blue-200">
+                                      主屏
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </>
+                            ) : (
+                              <Monitor size={12} className="text-[#8f97a6]" />
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            );
-          })}
+                      );
+                    })
+                  )}
+                </div>
+              );
+            },
+          )}
         </div>
 
         {/* Bottom-center glass canvas controls */}

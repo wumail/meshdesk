@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-agent"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "meshdesk-core",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2456,15 +2456,20 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-desktop"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
+ "auto-launch",
+ "cc",
+ "directories",
+ "hex",
  "meshdesk-core",
  "meshdesk-input",
  "meshdesk-proto",
  "objc2-app-kit",
  "objc2-foundation",
  "objc2-quartz-core",
+ "rand",
  "serde",
  "serde_json",
  "tauri",
@@ -2480,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-input"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -2495,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "meshdesk-proto"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "serde",
 ]

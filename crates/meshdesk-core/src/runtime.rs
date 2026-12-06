@@ -567,12 +567,13 @@ impl MeshRuntime {
         let conn_id = Uuid::new_v4().to_string();
         self.inner.upsert_peer_conn(
             peer_info.clone(),
-            tx,
+            tx.clone(),
             high_tx,
             conn_id.clone(),
             fingerprint,
             addr.clone(),
         );
+        self.inner.send_topology_sync(&tx);
         let inner_writer = self.inner.clone();
         let handle = tokio::spawn(peer_write_loop(writer, high_rx, rx));
         push_handle(&inner_writer, handle);
@@ -1605,6 +1606,15 @@ impl RuntimeInner {
         sent
     }
 
+    fn send_topology_sync(&self, tx: &mpsc::UnboundedSender<MeshWireMessage>) {
+        let topology_to_sync = self.config.topology();
+        if !topology_to_sync.placements.is_empty() {
+            let _ = tx.send(MeshWireMessage::TopologySync {
+                topology: topology_to_sync,
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upsert_peer_conn(
         &self,
@@ -1618,8 +1628,6 @@ impl RuntimeInner {
         info.status = PeerStatus::Online;
         info.is_local = false;
         let _ = self.config.update_peer_metadata(&info, Some(&addr));
-        let topology_to_sync = self.config.topology();
-        let sync_tx = tx.clone();
         {
             let mut peers = self
                 .peers
@@ -1644,11 +1652,6 @@ impl RuntimeInner {
             entry.tx = Some(tx);
             entry.high_tx = Some(high_tx);
             entry.conn_id = Some(conn_id);
-        }
-        if !topology_to_sync.placements.is_empty() {
-            let _ = sync_tx.send(MeshWireMessage::TopologySync {
-                topology: topology_to_sync,
-            });
         }
         self.emit_state();
     }
@@ -2219,12 +2222,13 @@ async fn dial_trusted_peer(inner: Arc<RuntimeInner>, peer: TrustedPeer) {
     let conn_id = Uuid::new_v4().to_string();
     inner.upsert_peer_conn(
         node,
-        tx,
+        tx.clone(),
         high_tx,
         conn_id.clone(),
         cert_fingerprint,
         peer.addr.clone(),
     );
+    inner.send_topology_sync(&tx);
     let write_handle = tokio::spawn(peer_write_loop(writer, high_rx, rx));
     push_handle(&inner, write_handle);
     let read_inner = inner.clone();
@@ -2248,6 +2252,7 @@ fn spawn_reconnect_loop(inner: Arc<RuntimeInner>) {
         }
         let mut interval = tokio::time::interval(StdDuration::from_secs(4));
         let mut tick: u64 = 0;
+        let mut active_cycle: u64 = 0;
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -2256,11 +2261,12 @@ fn spawn_reconnect_loop(inner: Arc<RuntimeInner>) {
                 _ = interval.tick() => {
                     let lightweight = inner_for_task.lightweight_mode.load(Ordering::Relaxed);
                     let run_now = !lightweight || tick % 2 == 0;
-                    let even_cycle = tick % 2 == 0;
                     tick = tick.wrapping_add(1);
                     if !run_now {
                         continue;
                     }
+                    let even_cycle = active_cycle % 2 == 0;
+                    active_cycle = active_cycle.wrapping_add(1);
                     let candidates: Vec<TrustedPeer> = {
                         let peers = inner_for_task
                             .peers
@@ -2409,6 +2415,7 @@ async fn handle_inbound(
                     node: inner.local_node_info(),
                     reason: None,
                 });
+                inner.send_topology_sync(&tx);
                 tracing::info!(peer = %info.node_id, addr = %peer_addr, "accepted pairing request");
                 registered = Some(info.node_id);
             }
@@ -2445,6 +2452,7 @@ async fn handle_inbound(
                     node: inner.local_node_info(),
                     cert_fingerprint: inner.identity.fingerprint.clone(),
                 });
+                inner.send_topology_sync(&tx);
                 registered = Some(info.node_id);
             }
             _ => bail!("first control frame was not a Hello or PairRequest"),
@@ -3478,6 +3486,99 @@ mod tests {
         let mut changed_peer = peer.clone();
         changed_peer.addr = "192.168.31.102".into();
         assert!(insert(&mut list, &changed_peer));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_succeeds_with_saved_topology_in_lightweight_mode() {
+        let dir_a = std::env::temp_dir().join(format!("meshdesk-reconn-topo-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("meshdesk-reconn-topo-b-{}", Uuid::new_v4()));
+
+        let opts = |name: &str, dir: &std::path::Path, ctrl_port: u16| MeshStartOptions {
+            node_name: Some(name.into()),
+            data_dir: Some(dir.to_path_buf()),
+            control_port: Some(ctrl_port),
+            input_port: Some(0),
+            bind_addr: Some("127.0.0.1".into()),
+            advertise_addr: Some("127.0.0.1".into()),
+            disable_clipboard: true,
+            disable_mdns: true,
+            ..Default::default()
+        };
+
+        let a = MeshRuntime::start(opts("node-a", &dir_a, 0)).await.expect("start a");
+        let b = MeshRuntime::start(opts("node-b", &dir_b, 0)).await.expect("start b");
+        let a_id = a.local_node_id();
+        let b_id = b.local_node_id();
+        let b_port = b.control_port();
+
+        // Save non-empty topology BEFORE pairing (regression test: PairAccept must precede TopologySync).
+        a.update_topology(TopologyConfig {
+            placements: vec![NodePlacement {
+                node_id: a_id.clone(),
+                x: 0,
+                y: 0,
+            }],
+            edge_hysteresis_px: 12,
+            hotkey_slots: BTreeMap::new(),
+            updated_at_ms: 0,
+        })
+        .expect("save topo a");
+        b.update_topology(TopologyConfig {
+            placements: vec![NodePlacement {
+                node_id: b_id.clone(),
+                x: 1920,
+                y: 0,
+            }],
+            edge_hysteresis_px: 12,
+            hotkey_slots: BTreeMap::new(),
+            updated_at_ms: 0,
+        })
+        .expect("save topo b");
+
+        let pairing = b.start_pairing();
+        a.join_peer("127.0.0.1".into(), b_port, pairing.code)
+            .await
+            .expect("pairing must succeed even when host has saved topology");
+
+        // Enable lightweight mode on A, shut down B, and restart B on same port.
+        // Reconnect must succeed even when both sides have saved topologies (Hello must precede TopologySync).
+        a.set_lightweight_mode(true);
+        b.shutdown();
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+
+        let b2 = MeshRuntime::start(opts("node-b", &dir_b, b_port))
+            .await
+            .expect("restart b");
+        b2.set_lightweight_mode(true);
+
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(12);
+        let mut reconnected = false;
+        while tokio::time::Instant::now() < deadline {
+            let a_sees_b = a
+                .state_snapshot()
+                .nodes
+                .iter()
+                .any(|n| n.node_id == b_id && n.status == PeerStatus::Online);
+            let b_sees_a = b2
+                .state_snapshot()
+                .nodes
+                .iter()
+                .any(|n| n.node_id == a_id && n.status == PeerStatus::Online);
+            if a_sees_b && b_sees_a {
+                reconnected = true;
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(120)).await;
+        }
+        assert!(
+            reconnected,
+            "peers with saved topologies must auto-reconnect in lightweight mode"
+        );
+
+        a.shutdown();
+        b2.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }
 

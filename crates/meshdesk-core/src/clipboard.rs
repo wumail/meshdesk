@@ -312,8 +312,77 @@ impl Drop for ClipboardManager {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn with_os_autorelease_pool<T>(f: impl FnOnce() -> T) -> T {
+    use std::ffi::c_void;
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    struct PoolGuard(*mut c_void);
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+    let _guard = PoolGuard(unsafe { objc_autoreleasePoolPush() });
+    f()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_os_autorelease_pool<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+/// Fast O(1) OS clipboard sequence/change counter so polling allocates zero bytes
+/// when the system clipboard has not changed (avoids decoding screenshots 3x/sec).
+fn os_clipboard_change_count() -> Option<i64> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        return with_os_autorelease_pool(|| unsafe {
+            let cls = objc_getClass(b"NSPasteboard\0".as_ptr().cast::<c_char>());
+            if cls.is_null() {
+                return None;
+            }
+            let sel_general = sel_registerName(b"generalPasteboard\0".as_ptr().cast::<c_char>());
+            let sel_count = sel_registerName(b"changeCount\0".as_ptr().cast::<c_char>());
+            let msg_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let pb = msg_obj(cls, sel_general);
+            if pb.is_null() {
+                return None;
+            }
+            let msg_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+                std::mem::transmute(objc_msgSend as *const ());
+            Some(msg_isize(pb, sel_count) as i64)
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetClipboardSequenceNumber() -> u32;
+        }
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        return if seq != 0 { Some(seq as i64) } else { None };
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 fn apply_to_system(clipboard: &mut arboard::Clipboard, item: &ClipboardItem) {
-    let result = match &item.content {
+    let is_image = matches!(item.content, ClipboardContent::ImagePng { .. });
+    let result = with_os_autorelease_pool(|| match &item.content {
         ClipboardContent::Text { text } => clipboard.set_text(text.clone()),
         ClipboardContent::ImagePng { png_base64, .. } => {
             let decoded = base64::engine::general_purpose::STANDARD.decode(png_base64);
@@ -339,7 +408,10 @@ fn apply_to_system(clipboard: &mut arboard::Clipboard, item: &ClipboardItem) {
                 }),
             }
         }
-    };
+    });
+    if is_image {
+        crate::telemetry::release_process_memory();
+    }
     if let Err(error) = result {
         tracing::debug!("clipboard apply skipped: {error}");
     }
@@ -354,6 +426,7 @@ fn poll_system_clipboard(
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut warned = false;
     let mut last_raw_image_hash: Option<String> = None;
+    let mut last_change_count: Option<i64> = None;
     while !stop.load(Ordering::Relaxed) {
         // Drain commands first so remote applies suppress the very next poll.
         loop {
@@ -361,6 +434,7 @@ fn poll_system_clipboard(
                 Ok(ClipboardCommand::Apply(item)) => {
                     if let Some(clipboard) = clipboard.as_mut() {
                         apply_to_system(clipboard, &item);
+                        last_change_count = os_clipboard_change_count();
                     }
                     let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
                     guard.last_hash = Some(item.sha256.clone());
@@ -373,12 +447,17 @@ fn poll_system_clipboard(
         }
 
         if clipboard.is_none() {
-            match arboard::Clipboard::new() {
+            match with_os_autorelease_pool(arboard::Clipboard::new) {
                 Ok(mut new_clipboard) => {
-                    // Baseline the current clipboard so startup does not
-                    // broadcast whatever was copied before MeshDesk started.
-                    if let Some(hash) = current_clipboard_hash(&mut new_clipboard, &mut last_raw_image_hash) {
-                        inner.lock().unwrap_or_else(|p| p.into_inner()).last_hash = Some(hash);
+                    // Record OS change counter first so startup does not decode a
+                    // multi-megabyte screenshot sitting on the clipboard unless it changes.
+                    last_change_count = os_clipboard_change_count();
+                    if last_change_count.is_none() {
+                        if let Some(hash) =
+                            current_clipboard_hash(&mut new_clipboard, &mut last_raw_image_hash)
+                        {
+                            inner.lock().unwrap_or_else(|p| p.into_inner()).last_hash = Some(hash);
+                        }
                     }
                     clipboard = Some(new_clipboard);
                 }
@@ -405,35 +484,52 @@ fn poll_system_clipboard(
         }
 
         if let Some(clipboard) = clipboard.as_mut() {
-            let polled = read_clipboard_content(clipboard, &mut last_raw_image_hash);
-            if let Some((content, hash)) = polled {
-                let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.suppress > 0 {
-                    guard.suppress -= 1;
-                    guard.last_hash = Some(hash);
-                } else if guard.last_hash.as_deref() != Some(hash.as_str()) {
-                    guard.last_hash = Some(hash);
-                    guard.lamport = guard.lamport.saturating_add(1);
-                    let item = ClipboardItem {
-                        id: Uuid::new_v4().to_string(),
-                        origin_node: guard.local_node_id.clone(),
-                        origin_name: guard.local_name.clone(),
-                        lamport_ts: guard.lamport,
-                        sha256: content_sha256(&content),
-                        created_at: Utc::now().to_rfc3339(),
-                        content,
-                    };
-                    guard.push_item(item.clone());
-                    drop(guard);
-                    let _ = out_tx.send(item);
+            let current_count = os_clipboard_change_count();
+            let unchanged = current_count.is_some() && current_count == last_change_count;
+            if !unchanged {
+                last_change_count = current_count;
+                let polled = with_os_autorelease_pool(|| {
+                    read_clipboard_content(clipboard, &mut last_raw_image_hash)
+                });
+                if let Some((content, hash)) = polled {
+                    let was_image = matches!(content, ClipboardContent::ImagePng { .. });
+                    let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.suppress > 0 {
+                        guard.suppress -= 1;
+                        guard.last_hash = Some(hash);
+                    } else if guard.last_hash.as_deref() != Some(hash.as_str()) {
+                        guard.last_hash = Some(hash);
+                        guard.lamport = guard.lamport.saturating_add(1);
+                        let item = ClipboardItem {
+                            id: Uuid::new_v4().to_string(),
+                            origin_node: guard.local_node_id.clone(),
+                            origin_name: guard.local_name.clone(),
+                            lamport_ts: guard.lamport,
+                            sha256: content_sha256(&content),
+                            created_at: Utc::now().to_rfc3339(),
+                            content,
+                        };
+                        guard.push_item(item.clone());
+                        drop(guard);
+                        let _ = out_tx.send(item);
+                    }
+                    if was_image {
+                        crate::telemetry::release_process_memory();
+                    }
                 }
             }
         }
 
-        match command_rx.recv_timeout(Duration::from_millis(350)) {
+        let poll_ms = if inner.lock().unwrap_or_else(|p| p.into_inner()).lightweight {
+            500
+        } else {
+            350
+        };
+        match command_rx.recv_timeout(Duration::from_millis(poll_ms)) {
             Ok(ClipboardCommand::Apply(item)) => {
                 if let Some(clipboard) = clipboard.as_mut() {
                     apply_to_system(clipboard, &item);
+                    last_change_count = os_clipboard_change_count();
                 }
                 let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
                 guard.last_hash = Some(item.sha256.clone());
@@ -557,5 +653,13 @@ mod tests {
         assert_eq!(img_count, 0);
         assert!(items.iter().any(|i| matches!(&i.content, ClipboardContent::Text { text } if text == "keep-me")));
         manager.shutdown();
+    }
+
+    #[test]
+    fn os_clipboard_change_count_is_safe() {
+        let count = os_clipboard_change_count();
+        #[cfg(target_os = "macos")]
+        assert!(count.is_some(), "macOS NSPasteboard.changeCount must return a value");
+        let _ = count;
     }
 }

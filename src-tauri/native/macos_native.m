@@ -13,7 +13,7 @@ static const CGFloat kHudHeight = 48.0;
 static const CGFloat kHudRadius = 24.0;
 
 static const CGFloat kMiniWidth = 356.0;
-static const CGFloat kMiniHeight = 524.0;
+static const CGFloat kMiniHeight = 532.0;
 static const CGFloat kMiniRadius = 18.0;
 
 static MeshActionCallback gActionCallback = NULL;
@@ -45,13 +45,23 @@ static NSColor *mesh_dynamic_color(NSColor *light, NSColor *dark) {
 }
 
 static NSImage *mesh_symbol(NSString *name, CGFloat ptSize, NSFontWeight weight, NSColor *tint) {
-    NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
-    if (!img) return nil;
-    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:ptSize weight:weight];
-    img = [img imageWithSymbolConfiguration:cfg] ?: img;
+    // Cache untinted template symbols to avoid repeated CoreSVG parsing.
+    static NSMutableDictionary<NSString *, NSImage *> *baseCache = nil;
+    if (!baseCache) {
+        baseCache = [NSMutableDictionary dictionary];
+    }
+    NSString *key = [NSString stringWithFormat:@"%@|%.1f|%.2f", name ?: @"", ptSize, weight];
+    NSImage *img = baseCache[key];
+    if (!img) {
+        img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+        if (!img) return nil;
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:ptSize weight:weight];
+        img = [img imageWithSymbolConfiguration:cfg] ?: img;
+        baseCache[key] = img;
+    }
     if (tint) {
         NSImageSymbolConfiguration *colorCfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:tint];
-        img = [img imageWithSymbolConfiguration:colorCfg] ?: img;
+        return [img imageWithSymbolConfiguration:colorCfg] ?: img;
     }
     return img;
 }
@@ -68,15 +78,31 @@ static NSString *mesh_os_label(NSString *osKind) {
     return @"macOS";
 }
 
-// Create native macOS 26 NSGlassEffectView (Regular) or fallback to NSVisualEffectView Popover.
-// Outputs the content container view via `outContainer`.
+// Create native macOS 26 NSGlassEffectView (Regular) or fallback to NSVisualEffectView Popover,
+// wrapped in a continuous-corner masked root NSView so borderless NSPanel never shows
+// rectangular backing or shadow corner artifacts on macOS 26 Tahoe.
 static NSView *mesh_create_glass_container(NSRect frame, CGFloat radius, NSView **outContainer) {
-    NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    NSRect bounds = NSMakeRect(0, 0, frame.size.width, frame.size.height);
+    NSView *wrapper = [[NSView alloc] initWithFrame:bounds];
+    wrapper.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    wrapper.wantsLayer = YES;
+    wrapper.layer.opaque = NO;
+    wrapper.layer.cornerRadius = radius;
+    wrapper.layer.cornerCurve = kCACornerCurveContinuous;
+    wrapper.layer.masksToBounds = YES;
+    wrapper.layer.backgroundColor = NSColor.clearColor.CGColor;
+
+    NSView *container = [[NSView alloc] initWithFrame:bounds];
     container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    container.wantsLayer = YES;
+    container.layer.opaque = NO;
+    container.layer.cornerRadius = radius;
+    container.layer.cornerCurve = kCACornerCurveContinuous;
+    container.layer.masksToBounds = YES;
 
     Class glassCls = NSClassFromString(@"NSGlassEffectView");
     if (glassCls != Nil) {
-        NSView *glass = [[glassCls alloc] initWithFrame:frame];
+        NSView *glass = [[glassCls alloc] initWithFrame:bounds];
         glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         SEL setStyleSel = NSSelectorFromString(@"setStyle:");
         if ([glass respondsToSelector:setStyleSel]) {
@@ -86,17 +112,22 @@ static NSView *mesh_create_glass_container(NSRect frame, CGFloat radius, NSView 
         if ([glass respondsToSelector:setRadiusSel]) {
             ((void (*)(id, SEL, CGFloat))objc_msgSend)(glass, setRadiusSel, radius);
         }
+        SEL setClipsSel = NSSelectorFromString(@"setClipsToBounds:");
+        if ([glass respondsToSelector:setClipsSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(glass, setClipsSel, YES);
+        }
         SEL setContentSel = NSSelectorFromString(@"setContentView:");
         if ([glass respondsToSelector:setContentSel]) {
             ((void (*)(id, SEL, id))objc_msgSend)(glass, setContentSel, container);
         } else {
             [glass addSubview:container];
         }
+        [wrapper addSubview:glass];
         if (outContainer) *outContainer = container;
-        return glass;
+        return wrapper;
     }
 
-    NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:frame];
+    NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:bounds];
     vev.material = NSVisualEffectMaterialPopover;
     vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     vev.state = NSVisualEffectStateActive;
@@ -106,8 +137,9 @@ static NSView *mesh_create_glass_container(NSRect frame, CGFloat radius, NSView 
     vev.layer.cornerCurve = kCACornerCurveContinuous;
     vev.layer.masksToBounds = YES;
     [vev addSubview:container];
+    [wrapper addSubview:vev];
     if (outContainer) *outContainer = container;
-    return vev;
+    return wrapper;
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +598,7 @@ static MeshNativeController *gController = nil;
     BOOL showHud = [st[@"showSwitchHud"] boolValue];
     BOOL autostart = [st[@"autostartEnabled"] boolValue];
     BOOL closeLight = [st[@"closeToLightweight"] boolValue];
-    NSString *version = st[@"version"] ?: @"0.1.12";
+    NSString *version = st[@"version"] ?: @"0.1.13";
     NSInteger onlineCount = [st[@"onlineCount"] integerValue];
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"MeshDesk"];
@@ -1076,8 +1108,8 @@ static MeshNativeController *gController = nil;
     self.miniOnlineLabel.frame = NSMakeRect(132, 10, 90, 15);
     [self.miniHeroCard addSubview:self.miniOnlineLabel];
 
-    self.miniFocusedNameLabel = mesh_label(@"MeshDesk", 14.0, NSFontWeightSemibold, NSColor.labelColor, NO);
-    self.miniFocusedNameLabel.frame = NSMakeRect(50, 27, 178, 19);
+    self.miniFocusedNameLabel = mesh_label(@"MeshDesk", 13.5, NSFontWeightSemibold, NSColor.labelColor, NO);
+    self.miniFocusedNameLabel.frame = NSMakeRect(50, 27, 194, 19);
     [self.miniHeroCard addSubview:self.miniFocusedNameLabel];
 
     self.miniFocusedSlotBox = [[MeshBoxView alloc] initWithFrame:NSMakeRect(230, 27, 30, 19)];
@@ -1134,8 +1166,8 @@ static MeshNativeController *gController = nil;
     };
     [self.miniHeroCard addSubview:panicBtn];
 
-    // ---- 3. Device Switcher Card (164..356, h=192) ----
-    MeshBoxView *devCard = [[MeshBoxView alloc] initWithFrame:NSMakeRect(10, 164, kMiniWidth - 20, 192)];
+    // ---- 3. Device Switcher Card (164..364, h=200 — fits 3 nodes cleanly without scrollbar) ----
+    MeshBoxView *devCard = [[MeshBoxView alloc] initWithFrame:NSMakeRect(10, 164, kMiniWidth - 20, 200)];
     devCard.cornerRadius = 12.0;
     devCard.fillColor = cardFill;
     devCard.strokeColor = cardStroke;
@@ -1162,17 +1194,18 @@ static MeshNativeController *gController = nil;
     };
     [devCard addSubview:pairBtn];
 
-    self.miniDevicesScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(8, 30, kMiniWidth - 36, 154)];
+    self.miniDevicesScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(8, 30, kMiniWidth - 36, 162)];
     self.miniDevicesScroll.drawsBackground = NO;
     self.miniDevicesScroll.borderType = NSNoBorder;
     self.miniDevicesScroll.hasVerticalScroller = YES;
     self.miniDevicesScroll.autohidesScrollers = YES;
-    self.miniDevicesDoc = [[MeshFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kMiniWidth - 36, 154)];
+    self.miniDevicesScroll.scrollerStyle = NSScrollerStyleOverlay;
+    self.miniDevicesDoc = [[MeshFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kMiniWidth - 36, 162)];
     self.miniDevicesScroll.documentView = self.miniDevicesDoc;
     [devCard addSubview:self.miniDevicesScroll];
 
-    // ---- 4. Clipboard Sync Card (364..470, h=106) ----
-    MeshBoxView *clipCard = [[MeshBoxView alloc] initWithFrame:NSMakeRect(10, 364, kMiniWidth - 20, 106)];
+    // ---- 4. Clipboard Sync Card (372..478, h=106) ----
+    MeshBoxView *clipCard = [[MeshBoxView alloc] initWithFrame:NSMakeRect(10, 372, kMiniWidth - 20, 106)];
     clipCard.cornerRadius = 12.0;
     clipCard.fillColor = cardFill;
     clipCard.strokeColor = cardStroke;
@@ -1259,12 +1292,12 @@ static MeshNativeController *gController = nil;
     };
     [clipPreview addSubview:self.miniClipActionBtn];
 
-    // ---- 5. Footer (478..524, h=46) ----
-    MeshBoxView *footerSep = [[MeshBoxView alloc] initWithFrame:NSMakeRect(0, 478, kMiniWidth, 1)];
+    // ---- 5. Footer (486..532, h=46) ----
+    MeshBoxView *footerSep = [[MeshBoxView alloc] initWithFrame:NSMakeRect(0, 486, kMiniWidth, 1)];
     footerSep.fillColor = hairlineColor;
     [root addSubview:footerSep];
 
-    MeshActionButton *openFullBtn = [[MeshActionButton alloc] initWithFrame:NSMakeRect(10, 487, 198, 28)];
+    MeshActionButton *openFullBtn = [[MeshActionButton alloc] initWithFrame:NSMakeRect(10, 495, 198, 28)];
     openFullBtn.btnRadius = 7.0;
     openFullBtn.normalBg = btnNormal;
     openFullBtn.hoverBg = btnHover;
@@ -1280,13 +1313,13 @@ static MeshNativeController *gController = nil;
     };
     [root addSubview:openFullBtn];
 
-    self.miniVersionBtn = [[MeshActionButton alloc] initWithFrame:NSMakeRect(216, 487, 94, 28)];
+    self.miniVersionBtn = [[MeshActionButton alloc] initWithFrame:NSMakeRect(216, 495, 94, 28)];
     self.miniVersionBtn.btnRadius = 7.0;
     self.miniVersionBtn.normalBg = btnNormal;
     self.miniVersionBtn.hoverBg = btnHover;
     self.miniVersionBtn.borderCol = btnBorder;
     self.miniVersionBtn.toolTip = @"检查应用更新";
-    self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"v0.1.12"
+    self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:@"v0.1.13"
                                                                           attributes:@{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: NSColor.secondaryLabelColor
@@ -1297,7 +1330,7 @@ static MeshNativeController *gController = nil;
     };
     [root addSubview:self.miniVersionBtn];
 
-    MeshActionButton *quitBtn = [self makeIconButtonAt:NSMakeRect(318, 487, 28, 28)
+    MeshActionButton *quitBtn = [self makeIconButtonAt:NSMakeRect(318, 495, 28, 28)
                                                 symbol:@"power"
                                                tooltip:@"彻底退出 MeshDesk"
                                                  onTap:^{
@@ -1310,7 +1343,7 @@ static MeshNativeController *gController = nil;
     [root addSubview:quitBtn];
 
     // ---- 6. Inline Toast overlay ----
-    self.miniToastBox = [[MeshBoxView alloc] initWithFrame:NSMakeRect(28, 444, kMiniWidth - 56, 28)];
+    self.miniToastBox = [[MeshBoxView alloc] initWithFrame:NSMakeRect(28, 452, kMiniWidth - 56, 28)];
     self.miniToastBox.cornerRadius = 14.0;
     self.miniToastBox.fillColor = mesh_dynamic_color(
         [NSColor colorWithWhite:0.98 alpha:0.94],
@@ -1434,13 +1467,13 @@ static MeshNativeController *gController = nil;
     if (focusedSlot != nil) {
         NSString *fname = st[@"focusedName"] ?: @"未聚焦";
         NSSize fsz = [fname sizeWithAttributes:@{ NSFontAttributeName: self.miniFocusedNameLabel.font }];
-        CGFloat fw = MIN(178.0, ceil(fsz.width) + 2.0);
+        CGFloat fw = MIN(194.0, ceil(fsz.width) + 2.0);
         self.miniFocusedNameLabel.frame = NSMakeRect(50, 27, fw, 19);
         self.miniFocusedSlotBox.frame = NSMakeRect(50 + fw + 6.0, 27, 30, 19);
         self.miniFocusedSlotLabel.stringValue = [NSString stringWithFormat:@"⌥%@", focusedSlot];
         self.miniFocusedSlotBox.hidden = NO;
     } else {
-        self.miniFocusedNameLabel.frame = NSMakeRect(50, 27, 214, 19);
+        self.miniFocusedNameLabel.frame = NSMakeRect(50, 27, 224, 19);
         self.miniFocusedSlotBox.hidden = YES;
     }
 
@@ -1490,7 +1523,7 @@ static MeshNativeController *gController = nil;
 
         // Name + local tag + slot
         NSTextField *nameLbl = mesh_label(row.nodeName, 12.0, NSFontWeightMedium, NSColor.labelColor, NO);
-        CGFloat nameMaxW = row.isLocal ? 148.0 : 184.0;
+        CGFloat nameMaxW = row.isLocal ? 170.0 : 206.0;
         NSSize nameSz = [row.nodeName sizeWithAttributes:@{ NSFontAttributeName: nameLbl.font }];
         CGFloat nameW = MIN(nameMaxW, ceil(nameSz.width) + 2.0);
         nameLbl.frame = NSMakeRect(42, 7, nameW, 16);
@@ -1595,7 +1628,7 @@ static MeshNativeController *gController = nil;
         self.miniClipActionBtn.hidden = YES;
     }
 
-    NSString *ver = st[@"version"] ?: @"0.1.12";
+    NSString *ver = st[@"version"] ?: @"0.1.13";
     self.miniVersionBtn.attributedTitle = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"v%@", ver]
                                                                           attributes:@{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightMedium],
@@ -1659,6 +1692,7 @@ static MeshNativeController *gController = nil;
 - (void)hideMiniPanel {
     if (self.miniPanel.isVisible) {
         [self.miniPanel orderOut:nil];
+        mesh_emit_action(@{ @"action": @"mini_closed" });
     }
 }
 

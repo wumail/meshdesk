@@ -109,6 +109,7 @@ struct DaemonCore {
     quitting: AtomicBool,
     close_to_lightweight: AtomicBool,
     mini_pinned: AtomicBool,
+    mini_visible: AtomicBool,
     edge_corner_deadzone_px: AtomicI32,
     show_switch_hud: AtomicBool,
     last_hud_state: Mutex<Option<(String, bool)>>,
@@ -1092,7 +1093,12 @@ async fn run_native_action_loop(
         let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
         match action {
             "mini_opened" => {
+                core.mini_visible.store(true, Ordering::Relaxed);
                 core.push_native_state();
+            }
+            "mini_closed" => {
+                core.mini_visible.store(false, Ordering::Relaxed);
+                release_process_memory();
             }
             "focus_node" => {
                 if let Some(nid) = val.get("nodeId").and_then(|v| v.as_str()) {
@@ -1284,7 +1290,9 @@ fn spawn_daemon_loops(core: Arc<DaemonCore>) {
                             "mesh:telemetry",
                             serde_json::to_value(&telemetry).unwrap_or(Value::Null),
                         );
-                        if last_native_telemetry.elapsed() >= Duration::from_secs(4) {
+                        if core_ev.mini_visible.load(Ordering::Relaxed)
+                            && last_native_telemetry.elapsed() >= Duration::from_secs(3)
+                        {
                             last_native_telemetry = Instant::now();
                             core_ev.push_native_state();
                         }
@@ -1465,10 +1473,15 @@ fn spawn_daemon_loops(core: Arc<DaemonCore>) {
     tokio::spawn(async move {
         let mut last_displays = platform::detect_displays();
         let mut last_accessibility = platform::has_accessibility_permission();
+        let mut reclaim_ticks: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(4)).await;
             if core_env.quitting.load(Ordering::Relaxed) {
                 break;
+            }
+            reclaim_ticks = reclaim_ticks.wrapping_add(1);
+            if reclaim_ticks % 7 == 0 && core_env.runtime.is_lightweight_mode() {
+                release_process_memory();
             }
             // Reap exited UI subprocess cleanly so no zombie lingers.
             if let Ok(mut guard) = core_env.ui_child.lock() {
@@ -1604,6 +1617,7 @@ pub fn run_macos_daemon(start_lightweight: bool) {
             quitting: AtomicBool::new(false),
             close_to_lightweight: AtomicBool::new(prefs.close_to_lightweight),
             mini_pinned: AtomicBool::new(prefs.mini_pinned),
+            mini_visible: AtomicBool::new(false),
             edge_corner_deadzone_px: AtomicI32::new(prefs.edge_corner_deadzone_px),
             show_switch_hud: AtomicBool::new(prefs.show_switch_hud),
             last_hud_state: Mutex::new(Some((

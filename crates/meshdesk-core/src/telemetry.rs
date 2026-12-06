@@ -2,6 +2,7 @@
 
 use chrono::Utc;
 use meshdesk_proto::{GpuStats, HostTelemetry, NodeId};
+#[cfg(not(target_os = "macos"))]
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use sysinfo::{
@@ -112,32 +113,35 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn detect_gpus() -> Vec<GpuStats> {
     let mut gpus = Vec::new();
 
-    let mut cmd = Command::new("nvidia-smi");
-    cmd.args([
-        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-        "--format=csv,noheader,nounits",
-    ]);
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+        let mut cmd = Command::new("nvidia-smi");
+        cmd.args([
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-                if fields.len() < 4 {
-                    continue;
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+                    if fields.len() < 4 {
+                        continue;
+                    }
+                    gpus.push(GpuStats {
+                        name: fields[0].to_string(),
+                        util_pct: fields[1].parse::<f32>().unwrap_or(0.0),
+                        mem_used_mb: fields[2].parse::<u64>().unwrap_or(0),
+                        mem_total_mb: fields[3].parse::<u64>().unwrap_or(0),
+                        temp_c: fields.get(4).and_then(|value| value.parse::<f32>().ok()),
+                    });
                 }
-                gpus.push(GpuStats {
-                    name: fields[0].to_string(),
-                    util_pct: fields[1].parse::<f32>().unwrap_or(0.0),
-                    mem_used_mb: fields[2].parse::<u64>().unwrap_or(0),
-                    mem_total_mb: fields[3].parse::<u64>().unwrap_or(0),
-                    temp_c: fields.get(4).and_then(|value| value.parse::<f32>().ok()),
-                });
             }
         }
     }

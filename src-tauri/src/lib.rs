@@ -1246,6 +1246,13 @@ fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) 
         let y = (screen_y + screen_h - HUD_HEIGHT - 72.0).max(screen_y + 32.0);
 
         if let Some(window) = handle.get_webview_window("hud") {
+            #[cfg(target_os = "macos")]
+            {
+                let win = window.clone();
+                let _ = window.run_on_main_thread(move || {
+                    apply_macos_rounded_corners_on_main(&win, 24.0);
+                });
+            }
             let _ = window.set_position(LogicalPosition::new(x, y));
             let _ = window.set_ignore_cursor_events(true);
             let _ = window.show();
@@ -1286,7 +1293,7 @@ fn trigger_focus_hud(app: &AppHandle, focused_node_id: &str, kvm_enabled: bool) 
                 .focusable(false)
                 .skip_taskbar(true)
                 .transparent(true)
-                .shadow(false)
+                .shadow(cfg!(target_os = "macos"))
                 .theme(None)
                 .visible(false);
 

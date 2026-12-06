@@ -8,35 +8,42 @@ html.mini-mode {
   background: transparent;
 
   /* Light appearance defaults (macOS Popover / Liquid Glass friendly) */
-  --m-shell-bg: rgba(244, 246, 250, 0.92);
+  --m-shell-bg: rgba(244, 246, 250, 0.94);
   --m-shell-ring: rgba(15, 23, 42, 0.10);
-  --m-chrome-bg: rgba(255, 255, 255, 0.68);
-  --m-card-bg: rgba(255, 255, 255, 0.72);
-  --m-card-hover: rgba(255, 255, 255, 0.88);
+  --m-hud-bg: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(244, 247, 252, 0.92) 100%
+  );
+  --m-hud-ring: rgba(15, 23, 42, 0.12);
+  --m-hud-highlight: rgba(255, 255, 255, 0.92);
+  --m-chrome-bg: rgba(255, 255, 255, 0.72);
+  --m-card-bg: rgba(255, 255, 255, 0.78);
+  --m-card-hover: rgba(255, 255, 255, 0.92);
   --m-subcard-bg: rgba(15, 23, 42, 0.045);
   --m-subcard-hover: rgba(15, 23, 42, 0.085);
 
   --m-border: rgba(15, 23, 42, 0.10);
   --m-border-strong: rgba(15, 23, 42, 0.17);
-  --m-inset-highlight: rgba(255, 255, 255, 0.72);
+  --m-inset-highlight: rgba(255, 255, 255, 0.82);
 
-  --m-ink: rgba(17, 24, 39, 0.94);
-  --m-ink-secondary: rgba(31, 41, 55, 0.78);
-  --m-ink-muted: rgba(55, 65, 81, 0.68);
+  --m-ink: rgba(15, 23, 42, 0.94);
+  --m-ink-secondary: rgba(30, 41, 59, 0.82);
+  --m-ink-muted: rgba(51, 65, 85, 0.72);
 
   --m-hero-active-bg: linear-gradient(
     180deg,
-    rgba(16, 185, 129, 0.18) 0%,
-    rgba(16, 185, 129, 0.08) 100%
+    rgba(236, 253, 245, 0.88) 0%,
+    rgba(246, 253, 249, 0.78) 100%
   );
-  --m-hero-active-border: rgba(5, 150, 105, 0.34);
+  --m-hero-active-border: rgba(5, 150, 105, 0.30);
 
   --m-ok-text: #047857;
-  --m-ok-pill-bg: rgba(16, 185, 129, 0.16);
-  --m-ok-pill-border: rgba(5, 150, 105, 0.30);
+  --m-ok-pill-bg: rgba(16, 185, 129, 0.14);
+  --m-ok-pill-border: rgba(5, 150, 105, 0.28);
   --m-ok-dot: #059669;
-  --m-ok-icon-bg: rgba(16, 185, 129, 0.16);
-  --m-ok-icon-border: rgba(5, 150, 105, 0.32);
+  --m-ok-icon-bg: rgba(16, 185, 129, 0.14);
+  --m-ok-icon-border: rgba(5, 150, 105, 0.30);
 
   --m-accent-text: #1d4ed8;
   --m-accent-bg: rgba(59, 130, 246, 0.14);
@@ -56,11 +63,14 @@ html.mini-mode {
   --m-input-bg: rgba(255, 255, 255, 0.72);
   --m-placeholder: rgba(55, 65, 81, 0.56);
 
-  --m-kbd-bg: rgba(255, 255, 255, 0.75);
-  --m-kbd-bottom: rgba(15, 23, 42, 0.18);
+  --m-kbd-bg: rgba(255, 255, 255, 0.84);
+  --m-kbd-border: rgba(15, 23, 42, 0.14);
+  --m-kbd-bottom: rgba(15, 23, 42, 0.22);
+  --m-kbd-shadow: 0 1px 1px rgba(15, 23, 42, 0.06);
   --m-switch-off-bg: rgba(15, 23, 42, 0.22);
   --m-switch-off-border: rgba(15, 23, 42, 0.14);
-  --m-tag-bg: rgba(15, 23, 42, 0.08);
+  --m-tag-bg: rgba(15, 23, 42, 0.065);
+  --m-tag-border: rgba(15, 23, 42, 0.11);
 
   --m-toast-bg: rgba(255, 255, 255, 0.92);
   --m-toast-border: rgba(15, 23, 42, 0.12);
@@ -82,17 +92,31 @@ html.mini-mode {
 }
 
 html.mini-mode.mini-vibrancy {
-  --m-shell-bg: rgba(255, 255, 255, 0.14);
-  --m-shell-ring: rgba(255, 255, 255, 0.56);
-  --m-chrome-bg: rgba(255, 255, 255, 0.22);
-  --m-card-bg: rgba(255, 255, 255, 0.44);
-  --m-card-hover: rgba(255, 255, 255, 0.64);
+  --m-shell-bg: rgba(246, 248, 252, 0.66);
+  --m-shell-ring: rgba(15, 23, 42, 0.10);
+  --m-hud-bg: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.84) 0%,
+    rgba(244, 247, 252, 0.76) 100%
+  );
+  --m-hud-ring: rgba(15, 23, 42, 0.12);
+  --m-hud-highlight: rgba(255, 255, 255, 0.90);
+  --m-chrome-bg: rgba(255, 255, 255, 0.56);
+  --m-card-bg: rgba(255, 255, 255, 0.74);
+  --m-card-hover: rgba(255, 255, 255, 0.88);
 }
 
 @media (prefers-color-scheme: dark) {
   html.mini-mode:not([data-mini-theme="light"]) {
     --m-shell-bg: rgba(16, 19, 25, 0.92);
     --m-shell-ring: rgba(255, 255, 255, 0.12);
+    --m-hud-bg: linear-gradient(
+      180deg,
+      rgba(24, 29, 39, 0.95) 0%,
+      rgba(16, 19, 26, 0.92) 100%
+    );
+    --m-hud-ring: rgba(255, 255, 255, 0.14);
+    --m-hud-highlight: rgba(255, 255, 255, 0.12);
     --m-chrome-bg: rgba(255, 255, 255, 0.04);
     --m-card-bg: rgba(255, 255, 255, 0.065);
     --m-card-hover: rgba(255, 255, 255, 0.105);
@@ -140,10 +164,13 @@ html.mini-mode.mini-vibrancy {
     --m-placeholder: rgba(148, 163, 184, 0.65);
 
     --m-kbd-bg: rgba(255, 255, 255, 0.12);
-    --m-kbd-bottom: rgba(0, 0, 0, 0.45);
+    --m-kbd-border: rgba(255, 255, 255, 0.16);
+    --m-kbd-bottom: rgba(0, 0, 0, 0.48);
+    --m-kbd-shadow: 0 1px 1px rgba(0, 0, 0, 0.28);
     --m-switch-off-bg: rgba(255, 255, 255, 0.20);
     --m-switch-off-border: rgba(255, 255, 255, 0.14);
     --m-tag-bg: rgba(255, 255, 255, 0.10);
+    --m-tag-border: rgba(255, 255, 255, 0.13);
 
     --m-toast-bg: rgba(24, 28, 37, 0.90);
     --m-toast-border: rgba(255, 255, 255, 0.14);
@@ -165,17 +192,31 @@ html.mini-mode.mini-vibrancy {
   }
 
   html.mini-mode.mini-vibrancy:not([data-mini-theme="light"]) {
-    --m-shell-bg: rgba(20, 23, 30, 0.24);
+    --m-shell-bg: rgba(18, 21, 28, 0.56);
     --m-shell-ring: rgba(255, 255, 255, 0.16);
-    --m-chrome-bg: rgba(255, 255, 255, 0.045);
-    --m-card-bg: rgba(255, 255, 255, 0.075);
-    --m-card-hover: rgba(255, 255, 255, 0.115);
+    --m-hud-bg: linear-gradient(
+      180deg,
+      rgba(28, 33, 44, 0.78) 0%,
+      rgba(18, 21, 29, 0.72) 100%
+    );
+    --m-hud-ring: rgba(255, 255, 255, 0.16);
+    --m-hud-highlight: rgba(255, 255, 255, 0.14);
+    --m-chrome-bg: rgba(255, 255, 255, 0.05);
+    --m-card-bg: rgba(255, 255, 255, 0.08);
+    --m-card-hover: rgba(255, 255, 255, 0.12);
   }
 }
 
 html.mini-mode[data-mini-theme="dark"] {
   --m-shell-bg: rgba(16, 19, 25, 0.92);
   --m-shell-ring: rgba(255, 255, 255, 0.12);
+  --m-hud-bg: linear-gradient(
+    180deg,
+    rgba(24, 29, 39, 0.95) 0%,
+    rgba(16, 19, 26, 0.92) 100%
+  );
+  --m-hud-ring: rgba(255, 255, 255, 0.14);
+  --m-hud-highlight: rgba(255, 255, 255, 0.12);
   --m-chrome-bg: rgba(255, 255, 255, 0.04);
   --m-card-bg: rgba(255, 255, 255, 0.065);
   --m-card-hover: rgba(255, 255, 255, 0.105);
@@ -223,10 +264,13 @@ html.mini-mode[data-mini-theme="dark"] {
   --m-placeholder: rgba(148, 163, 184, 0.65);
 
   --m-kbd-bg: rgba(255, 255, 255, 0.12);
-  --m-kbd-bottom: rgba(0, 0, 0, 0.45);
+  --m-kbd-border: rgba(255, 255, 255, 0.16);
+  --m-kbd-bottom: rgba(0, 0, 0, 0.48);
+  --m-kbd-shadow: 0 1px 1px rgba(0, 0, 0, 0.28);
   --m-switch-off-bg: rgba(255, 255, 255, 0.20);
   --m-switch-off-border: rgba(255, 255, 255, 0.14);
   --m-tag-bg: rgba(255, 255, 255, 0.10);
+  --m-tag-border: rgba(255, 255, 255, 0.13);
 
   --m-toast-bg: rgba(24, 28, 37, 0.90);
   --m-toast-border: rgba(255, 255, 255, 0.14);
@@ -248,11 +292,18 @@ html.mini-mode[data-mini-theme="dark"] {
 }
 
 html.mini-mode.mini-vibrancy[data-mini-theme="dark"] {
-  --m-shell-bg: rgba(20, 23, 30, 0.24);
+  --m-shell-bg: rgba(18, 21, 28, 0.56);
   --m-shell-ring: rgba(255, 255, 255, 0.16);
-  --m-chrome-bg: rgba(255, 255, 255, 0.045);
-  --m-card-bg: rgba(255, 255, 255, 0.075);
-  --m-card-hover: rgba(255, 255, 255, 0.115);
+  --m-hud-bg: linear-gradient(
+    180deg,
+    rgba(28, 33, 44, 0.78) 0%,
+    rgba(18, 21, 29, 0.72) 100%
+  );
+  --m-hud-ring: rgba(255, 255, 255, 0.16);
+  --m-hud-highlight: rgba(255, 255, 255, 0.14);
+  --m-chrome-bg: rgba(255, 255, 255, 0.05);
+  --m-card-bg: rgba(255, 255, 255, 0.08);
+  --m-card-hover: rgba(255, 255, 255, 0.12);
 }
 
 html.mini-mode body,
@@ -374,17 +425,21 @@ html.mini-mode:not(.mini-vibrancy) .mini-shell {
 }
 
 .mini-hud-pill {
-  background: var(--m-shell-bg);
+  background: var(--m-hud-bg);
   color: var(--m-ink);
   border-radius: 999px;
-  border: 1px solid var(--m-shell-ring);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--m-inset-highlight);
+  border: 1px solid var(--m-hud-ring);
+  box-shadow:
+    0 8px 28px rgba(0, 0, 0, 0.22),
+    inset 0 1px 0 var(--m-hud-highlight);
 }
 
 html.mini-mode.mini-vibrancy .mini-hud-pill {
-  border-radius: 0;
+  border-radius: 999px;
   border: none;
-  box-shadow: none;
+  box-shadow:
+    inset 0 0 0 1px var(--m-hud-ring),
+    inset 0 1px 0 1px var(--m-hud-highlight);
 }
 
 html.mini-mode:not(.mini-vibrancy) .mini-hud-pill {
@@ -399,6 +454,7 @@ html.mini-mode:not(.mini-vibrancy) .mini-hud-pill {
 
 .mini-tag {
   background: var(--m-tag-bg);
+  border: 1px solid var(--m-tag-border);
   color: var(--m-ink-secondary);
 }
 
@@ -525,11 +581,23 @@ html.mini-mode .seg-btn-active {
 }
 
 html.mini-mode .native-kbd {
-  border-color: var(--m-border);
+  border-color: var(--m-kbd-border);
+  border-bottom-width: 1.5px;
   border-bottom-color: var(--m-kbd-bottom);
   background: var(--m-kbd-bg);
   color: var(--m-ink);
-  box-shadow: inset 0 1px 0 var(--m-inset-highlight);
+  box-shadow:
+    var(--m-kbd-shadow),
+    inset 0 1px 0 var(--m-inset-highlight);
+}
+
+.mini-hud-pill .native-kbd-sm {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
 }
 
 html.mini-mode .switch {

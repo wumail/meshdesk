@@ -79,9 +79,13 @@ export default function HudApp() {
 
       <div className="flex shrink-0 items-center gap-1.5">
         {!hud.kvmEnabled ? (
-          <span className="mini-ink-muted mono text-[10px]">已暂停</span>
+          <span className="mini-tag mono inline-flex h-[20px] items-center rounded-md px-1.5 text-[10px] font-medium leading-none">
+            已暂停
+          </span>
         ) : hud.isLocal ? (
-          <span className="mini-tag rounded px-1.5 py-0.5 text-[10px] leading-none">本机</span>
+          <span className="mini-tag inline-flex h-[20px] items-center rounded-md px-1.5 text-[10.5px] font-medium leading-none">
+            本机
+          </span>
         ) : (
           <span className="mini-ink-muted mono text-[9.5px]">Esc×3 回本机</span>
         )}

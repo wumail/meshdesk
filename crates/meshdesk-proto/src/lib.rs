@@ -86,6 +86,10 @@ pub struct NodeInfo {
     pub is_local: bool,
     pub is_elevated: bool,
     pub has_accessibility: bool,
+    /// Peer advertises lossless macOS raw `CGEvent` passthrough support
+    /// (`InputEvent::MacRawEvent`) for trackpad gestures and phased scroll.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supports_mac_raw_events: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -278,6 +282,13 @@ pub enum InputEvent {
         /// Canonical sign: `dy > 0` = scroll up, `dx > 0` = scroll right.
         #[serde(default, skip_serializing_if = "is_false")]
         pixel: bool,
+    },
+    /// Lossless serialized macOS `CGEvent` (`CGEventCreateData` / `CGEventCreateFromData`)
+    /// for Mac-to-Mac trackpad gestures (pinch, rotate, smart zoom, swipe/dock gestures,
+    /// Force Touch) and phase-accurate continuous trackpad scroll.
+    MacRawEvent {
+        event_type: u32,
+        data_base64: String,
     },
     Key { key: LogicalKey, down: bool, mods: ModifierMask },
     ReleaseAll,

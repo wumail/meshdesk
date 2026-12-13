@@ -81,6 +81,13 @@ pub trait InputCapture: Send {
     fn set_capture_remote(&self, active: bool);
     /// Bitmask (`1 << slot` for slots `1..=9`) of active `Opt/Alt+1..9` focus slots.
     fn set_hotkey_slot_mask(&self, _mask: u16) {}
+    /// Enable lossless macOS raw `CGEvent` passthrough when the focused remote
+    /// peer is a compatible macOS host.
+    ///
+    /// - `gestures`: forward trackpad gesture/touch/pressure events raw.
+    /// - `raw_continuous_scroll`: forward continuous phased trackpad scroll
+    ///   events raw (disabled if the active profile requests `scroll_invert`).
+    fn set_mac_raw_passthrough(&self, _gestures: bool, _raw_continuous_scroll: bool) {}
     /// Warp the local OS cursor to `(x, y)` (used when returning from remote).
     fn set_local_cursor_pos(&self, _x: i32, _y: i32) {}
     fn stop(&self);

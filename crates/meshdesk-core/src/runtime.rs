@@ -261,6 +261,7 @@ impl MeshRuntime {
                         is_local: false,
                         is_elevated: false,
                         has_accessibility: false,
+                        supports_mac_raw_events: false,
                     },
                     addr: peer.addr.clone(),
                     peer_ip: peer.addr.parse::<IpAddr>().ok(),
@@ -1432,6 +1433,7 @@ impl RuntimeInner {
             is_local: true,
             is_elevated,
             has_accessibility,
+            supports_mac_raw_events: self.os == OsKind::MacOs,
         }
     }
 
@@ -2077,6 +2079,10 @@ enum InputEventWire {
         dx: i32,
         dy: i32,
     },
+    MacRawEvent {
+        event_type: u32,
+        data_base64: String,
+    },
 }
 
 impl From<&InputEvent> for InputEventWire {
@@ -2098,6 +2104,13 @@ impl From<&InputEvent> for InputEventWire {
                 dy,
                 pixel: true,
             } => Self::MouseScrollPixel { dx: *dx, dy: *dy },
+            InputEvent::MacRawEvent {
+                event_type,
+                data_base64,
+            } => Self::MacRawEvent {
+                event_type: *event_type,
+                data_base64: data_base64.clone(),
+            },
             InputEvent::Key { key, down, mods } => Self::Key {
                 key: *key,
                 down: *down,
@@ -2128,6 +2141,13 @@ impl From<InputEventWire> for InputEvent {
                 dx,
                 dy,
                 pixel: true,
+            },
+            InputEventWire::MacRawEvent {
+                event_type,
+                data_base64,
+            } => Self::MacRawEvent {
+                event_type,
+                data_base64,
             },
             InputEventWire::Key { key, down, mods } => Self::Key { key, down, mods },
             InputEventWire::ReleaseAll => Self::ReleaseAll,
@@ -3095,6 +3115,7 @@ async fn handle_wire(
                         }
                         entry.info.is_elevated = node.is_elevated;
                         entry.info.has_accessibility = node.has_accessibility;
+                        entry.info.supports_mac_raw_events = node.supports_mac_raw_events;
                         updated_info = Some(entry.info.clone());
                     }
                 }
@@ -3875,6 +3896,7 @@ mod tests {
                 is_local: false,
                 is_elevated: false,
                 has_accessibility: false,
+                supports_mac_raw_events: false,
             },
             cert_fingerprint: good_fp,
         };
@@ -4084,5 +4106,52 @@ mod runtime_udp_probe {
         let encoded = encode_input_datagram(&dg).unwrap();
         let decoded = decode_input_datagram(&encoded).unwrap();
         assert_eq!(decoded.event, px);
+    }
+
+    #[test]
+    fn mac_raw_event_wire_and_capability_are_backwards_compatible() {
+        let raw = InputEvent::MacRawEvent {
+            event_type: 29,
+            data_base64: "AQIDBA==".into(),
+        };
+        let json = serde_json::to_string(&raw).unwrap();
+        assert!(json.contains(r#""type":"mac_raw_event""#));
+        assert_eq!(serde_json::from_str::<InputEvent>(&json).unwrap(), raw);
+
+        let dg = InputDatagram {
+            seq: 77,
+            source_node: "mac-a".into(),
+            target_node: "mac-b".into(),
+            event: raw.clone(),
+        };
+        let encoded = encode_input_datagram(&dg).unwrap();
+        let decoded = decode_input_datagram(&encoded).unwrap();
+        assert_eq!(decoded.event, raw);
+
+        // Legacy NodeInfo JSON without `supports_mac_raw_events` defaults to false.
+        let legacy_node: NodeInfo = serde_json::from_str(
+            r#"{
+                "node_id":"old-mac",
+                "name":"Old Mac",
+                "os":"mac_os",
+                "role":"desktop",
+                "addr":"10.0.0.5",
+                "control_port":29710,
+                "input_port":29711,
+                "displays":[],
+                "status":"online",
+                "rtt_ms":null,
+                "clipboard_mode":"bidirectional",
+                "scroll_invert":false,
+                "ssh_enabled":false,
+                "is_local":false,
+                "is_elevated":false,
+                "has_accessibility":true
+            }"#,
+        )
+        .unwrap();
+        assert!(!legacy_node.supports_mac_raw_events);
+        let reserialized = serde_json::to_string(&legacy_node).unwrap();
+        assert!(!reserialized.contains("supports_mac_raw_events"));
     }
 }

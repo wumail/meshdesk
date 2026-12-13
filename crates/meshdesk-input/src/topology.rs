@@ -163,6 +163,7 @@ impl TopologyRouter {
             is_local: true,
             is_elevated: false,
             has_accessibility: false,
+            supports_mac_raw_events: local_os == OsKind::MacOs,
         };
         Self::new(local_node_id, vec![node], TopologyConfig::default())
     }
@@ -892,6 +893,7 @@ mod tests {
             is_local,
             is_elevated: false,
             has_accessibility: true,
+            supports_mac_raw_events: os == OsKind::MacOs,
         }
     }
 

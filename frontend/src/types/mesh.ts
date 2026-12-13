@@ -57,6 +57,7 @@ export interface NodeInfo {
   is_local: boolean;
   is_elevated: boolean;
   has_accessibility: boolean;
+  supports_mac_raw_events?: boolean;
 }
 
 export interface TopologyConfig {
@@ -154,6 +155,7 @@ export type InputEvent =
   | { type: "mouse_move_abs"; nx: number; ny: number }
   | { type: "mouse_button"; button: MouseButton; down: boolean }
   | { type: "mouse_scroll"; dx: number; dy: number; pixel?: boolean }
+  | { type: "mac_raw_event"; event_type: number; data_base64: string }
   | { type: "key"; key: LogicalKey; down: boolean; mods: ModifierMask }
   | { type: "release_all" }
   | { type: "enter_edge"; edge: EdgeSide; norm_pos: number }

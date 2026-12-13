@@ -167,6 +167,7 @@ impl KvmController {
     pub fn set_matrix_config(&mut self, matrix: RemapMatrixConfig) {
         self.remap.set_config(matrix);
         self.refresh_scroll_invert();
+        self.refresh_mac_raw_passthrough();
     }
 
     pub fn set_nodes(&mut self, nodes: Vec<NodeInfo>) {
@@ -300,6 +301,25 @@ impl KvmController {
                     if dx != 0 || dy != 0 {
                         let target = self.router.focused_node_id().to_string();
                         self.push_outbound(target, InputEvent::MouseScroll { dx, dy, pixel });
+                    }
+                }
+            }
+            InputEvent::MacRawEvent {
+                event_type,
+                data_base64,
+            } => {
+                if self.is_remote_focused() {
+                    if let Some(node) = self.router.focused_node() {
+                        if node.os == OsKind::MacOs && node.supports_mac_raw_events {
+                            let target = node.node_id.clone();
+                            self.push_outbound(
+                                target,
+                                InputEvent::MacRawEvent {
+                                    event_type,
+                                    data_base64,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -616,6 +636,22 @@ impl KvmController {
         } else {
             self.scroll_invert = false;
         }
+        self.refresh_mac_raw_passthrough();
+    }
+
+    fn refresh_mac_raw_passthrough(&self) {
+        let remote = self.is_remote_focused();
+        let target_supports_mac_raw = self.local_os == OsKind::MacOs
+            && remote
+            && self
+                .router
+                .focused_node()
+                .map(|n| n.os == OsKind::MacOs && n.supports_mac_raw_events)
+                .unwrap_or(false);
+        self.capture.set_mac_raw_passthrough(
+            target_supports_mac_raw,
+            target_supports_mac_raw && !self.scroll_invert,
+        );
     }
 
     fn refresh_hotkey_mask(&self, remote: bool) {
@@ -738,6 +774,7 @@ mod tests {
             is_local,
             is_elevated: false,
             has_accessibility: true,
+            supports_mac_raw_events: os == OsKind::MacOs,
         }
     }
 
@@ -1165,5 +1202,110 @@ mod tests {
         let rebound = c.handle_captured(CapturedInput::local_move(mac.width - 1, mac.center().1, 6, 0));
         assert!(rebound.is_empty());
         assert!(c.router().is_local_focused());
+    }
+
+    struct PassthroughSpyCapture {
+        remote: std::sync::atomic::AtomicBool,
+        flags: std::sync::Arc<parking_lot::Mutex<(bool, bool)>>,
+    }
+
+    impl PassthroughSpyCapture {
+        fn new(flags: std::sync::Arc<parking_lot::Mutex<(bool, bool)>>) -> Self {
+            Self {
+                remote: std::sync::atomic::AtomicBool::new(false),
+                flags,
+            }
+        }
+    }
+
+    impl InputCapture for PassthroughSpyCapture {
+        fn start(&self, _cb: Box<dyn FnMut(CapturedInput) + Send>) -> Result<()> {
+            Ok(())
+        }
+        fn set_capture_remote(&self, active: bool) {
+            self.remote.store(active, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn set_mac_raw_passthrough(&self, gestures: bool, raw_continuous_scroll: bool) {
+            *self.flags.lock() = (gestures, raw_continuous_scroll);
+        }
+        fn stop(&self) {}
+        fn is_remote_active(&self) -> bool {
+            self.remote.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn mac_raw_passthrough_negotiates_only_for_capable_mac_peers() {
+        let flags = std::sync::Arc::new(parking_lot::Mutex::new((false, false)));
+        let mut legacy_mac = node(
+            "mac-old",
+            OsKind::MacOs,
+            vec![display("old-main", 0, 0, 1920, 1080, true)],
+            false,
+        );
+        legacy_mac.supports_mac_raw_events = false;
+
+        let nodes = vec![
+            node(
+                "mac-local",
+                OsKind::MacOs,
+                vec![display("local-main", 0, 0, 1920, 1080, true)],
+                true,
+            ),
+            node(
+                "mac-peer",
+                OsKind::MacOs,
+                vec![display("peer-main", 0, 0, 2560, 1440, true)],
+                false,
+            ),
+            legacy_mac,
+            node(
+                "win",
+                OsKind::Windows,
+                vec![display("win-main", 0, 0, 1920, 1080, true)],
+                false,
+            ),
+        ];
+        let topology = TopologyConfig {
+            placements: Vec::new(),
+            edge_hysteresis_px: 12,
+            hotkey_slots: slots_for_nodes(&nodes),
+            updated_at_ms: 0,
+        };
+        let mut c = KvmController::with_platform(
+            "mac-local".to_string(),
+            OsKind::MacOs,
+            nodes,
+            topology,
+            default_matrix_config(),
+            Box::new(PassthroughSpyCapture::new(flags.clone())),
+            Box::new(NullInjector::new()),
+        );
+
+        let raw_gesture = InputEvent::MacRawEvent {
+            event_type: 29,
+            data_base64: "AQID".to_string(),
+        };
+
+        // Focused locally: disabled.
+        assert_eq!(*flags.lock(), (false, false));
+
+        // Focused on compatible Mac peer: both gestures and raw continuous scroll enabled.
+        assert!(c.focus_node("mac-peer"));
+        assert_eq!(*flags.lock(), (true, true));
+        let out = c.handle_captured(CapturedInput::new(raw_gesture.clone()));
+        assert_eq!(out, vec![raw_gesture.clone()]);
+
+        // Focused on legacy Mac peer (supports_mac_raw_events = false): disabled & filtered.
+        assert!(c.focus_node("mac-old"));
+        assert_eq!(*flags.lock(), (false, false));
+        let out_old = c.handle_captured(CapturedInput::new(raw_gesture.clone()));
+        assert!(out_old.is_empty());
+
+        // Focused on Windows peer: disabled & filtered.
+        assert!(c.focus_node("win"));
+        assert_eq!(*flags.lock(), (false, false));
+        let out_win = c.handle_captured(CapturedInput::new(raw_gesture));
+        assert!(out_win.is_empty());
     }
 }

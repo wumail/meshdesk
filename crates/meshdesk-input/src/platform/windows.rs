@@ -1225,6 +1225,7 @@ impl InputInjector for WindowsInputInjector {
                 Self::release_all_modifiers()?;
                 self.release_all_buttons()?;
             }
+            InputEvent::MacRawEvent { .. } => {}
         }
         Ok(())
     }

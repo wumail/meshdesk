@@ -19,6 +19,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
@@ -41,6 +43,7 @@ type CFRunLoopSourceRef = *mut c_void;
 type CFRunLoopRef = *mut c_void;
 type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
+type CFDataRef = *const c_void;
 type CFDictionaryRef = *const c_void;
 type CFAllocatorRef = *mut c_void;
 type CFTypeRef = *const c_void;
@@ -87,10 +90,19 @@ const kCGEventRightMouseDragged: u32 = 7;
 const kCGEventKeyDown: u32 = 10;
 const kCGEventKeyUp: u32 = 11;
 const kCGEventFlagsChanged: u32 = 12;
+const kCGEventRotate: u32 = 18;
+const kCGEventBeginGesture: u32 = 19;
+const kCGEventEndGesture: u32 = 20;
 const kCGEventScrollWheel: u32 = 22;
 const kCGEventOtherMouseDown: u32 = 25;
 const kCGEventOtherMouseUp: u32 = 26;
 const kCGEventOtherMouseDragged: u32 = 27;
+const kCGEventGesture: u32 = 29;
+const kCGEventMagnify: u32 = 30;
+const kCGEventSwipe: u32 = 31;
+const kCGEventSmartMagnify: u32 = 32;
+const kCGEventQuickLook: u32 = 33;
+const kCGEventPressure: u32 = 34;
 const kCGEventTapDisabledByTimeout: u32 = 0xFFFF_FFFE;
 const kCGEventTapDisabledByUserInput: u32 = 0xFFFF_FFFF;
 
@@ -107,10 +119,19 @@ const kCGMouseEventDeltaY: u32 = 5;
 const kCGKeyboardEventKeycode: u32 = 9;
 const kCGScrollWheelEventDeltaAxis1: u32 = 11;
 const kCGScrollWheelEventDeltaAxis2: u32 = 12;
+const kCGEventTargetProcessSerialNumber: u32 = 39;
+const kCGEventTargetUnixProcessID: u32 = 40;
+const kCGEventSourceUserData: u32 = 42;
 const kCGScrollWheelEventIsContinuous: u32 = 88;
+const kCGMouseEventWindowUnderMousePointer: u32 = 91;
+const kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent: u32 = 92;
 const kCGScrollWheelEventPointDeltaAxis1: u32 = 96;
 const kCGScrollWheelEventPointDeltaAxis2: u32 = 97;
-const kCGEventSourceUserData: u32 = 42;
+const kCGScrollWheelEventScrollPhase: u32 = 99;
+const kCGScrollWheelEventMomentumPhase: u32 = 123;
+
+const MAX_MAC_RAW_EVENT_BYTES: usize = 64 * 1024;
+const CLOCK_UPTIME_RAW: c_int = 8;
 
 const kCGScrollEventUnitPixel: u32 = 0;
 const kCGScrollEventUnitLine: u32 = 1;
@@ -145,7 +166,12 @@ extern "C" {
     fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
+    fn CGEventGetType(event: CGEventRef) -> u32;
+    fn CGEventGetTimestamp(event: CGEventRef) -> u64;
+    fn CGEventSetTimestamp(event: CGEventRef, timestamp: u64);
     fn CGEventCreate(source: *mut c_void) -> CGEventRef;
+    fn CGEventCreateData(allocator: CFAllocatorRef, event: CGEventRef) -> CFDataRef;
+    fn CGEventCreateFromData(allocator: CFAllocatorRef, data: CFDataRef) -> CGEventRef;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
     fn CGEventSetType(event: CGEventRef, event_type: u32);
@@ -226,6 +252,9 @@ extern "C" {
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFRelease(cf: CFTypeRef);
+    fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+    fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+    fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
     fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(array: CFArrayRef, index: CFIndex) -> *const c_void;
     fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
@@ -237,6 +266,86 @@ extern "C" {
     ) -> Boolean;
     fn CFNumberGetValue(number: *const c_void, the_type: c_int, value_ptr: *mut c_void) -> Boolean;
     static kCFRunLoopCommonModes: CFStringRef;
+}
+
+extern "C" {
+    fn clock_gettime_nsec_np(clock_id: c_int) -> u64;
+}
+
+fn uptime_ns() -> u64 {
+    unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+}
+
+fn is_mac_gesture_event_type(event_type: u32) -> bool {
+    matches!(
+        event_type,
+        kCGEventRotate
+            | kCGEventBeginGesture
+            | kCGEventEndGesture
+            | kCGEventGesture
+            | kCGEventMagnify
+            | kCGEventSwipe
+            | kCGEventSmartMagnify
+            | kCGEventQuickLook
+            | kCGEventPressure
+    )
+}
+
+fn is_allowed_mac_raw_event_type(event_type: u32) -> bool {
+    event_type == kCGEventScrollWheel || is_mac_gesture_event_type(event_type)
+}
+
+fn serialize_cg_event(event: CGEventRef) -> Option<String> {
+    if event.is_null() {
+        return None;
+    }
+    unsafe {
+        let cf_data = CGEventCreateData(ptr::null_mut(), event);
+        if cf_data.is_null() {
+            return None;
+        }
+        let len = CFDataGetLength(cf_data);
+        let bytes_ptr = CFDataGetBytePtr(cf_data);
+        let encoded = if len > 0 && (len as usize) <= MAX_MAC_RAW_EVENT_BYTES && !bytes_ptr.is_null()
+        {
+            let slice = std::slice::from_raw_parts(bytes_ptr, len as usize);
+            Some(BASE64_STANDARD.encode(slice))
+        } else {
+            None
+        };
+        CFRelease(cf_data as CFTypeRef);
+        encoded
+    }
+}
+
+fn deserialize_mac_raw_event(expected_type: u32, data_base64: &str) -> Option<CGEventRef> {
+    if !is_allowed_mac_raw_event_type(expected_type)
+        || data_base64.is_empty()
+        || data_base64.len() > MAX_MAC_RAW_EVENT_BYTES * 2
+    {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(data_base64).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_MAC_RAW_EVENT_BYTES {
+        return None;
+    }
+    unsafe {
+        let cf_data = CFDataCreate(ptr::null_mut(), bytes.as_ptr(), bytes.len() as CFIndex);
+        if cf_data.is_null() {
+            return None;
+        }
+        let event = CGEventCreateFromData(ptr::null_mut(), cf_data);
+        CFRelease(cf_data as CFTypeRef);
+        if event.is_null() {
+            return None;
+        }
+        let actual_type = CGEventGetType(event);
+        if actual_type != expected_type || !is_allowed_mac_raw_event_type(actual_type) {
+            CFRelease(event as CFTypeRef);
+            return None;
+        }
+        Some(event)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +528,8 @@ pub fn foreground_app() -> Option<String> {
 struct CaptureState {
     callback: Mutex<Option<Box<dyn FnMut(CapturedInput) + Send>>>,
     remote: AtomicBool,
+    mac_raw_gestures: AtomicBool,
+    mac_raw_scroll: AtomicBool,
     running: AtomicBool,
     warping: AtomicBool,
     slot_mask: AtomicU16,
@@ -439,6 +550,8 @@ impl CaptureState {
         Self {
             callback: Mutex::new(None),
             remote: AtomicBool::new(false),
+            mac_raw_gestures: AtomicBool::new(false),
+            mac_raw_scroll: AtomicBool::new(false),
             running: AtomicBool::new(false),
             warping: AtomicBool::new(false),
             slot_mask: AtomicU16::new(0),
@@ -638,6 +751,15 @@ impl InputCapture for MacInputCapture {
         self.state.slot_mask.store(mask, Ordering::Relaxed);
     }
 
+    fn set_mac_raw_passthrough(&self, gestures: bool, raw_continuous_scroll: bool) {
+        self.state
+            .mac_raw_gestures
+            .store(gestures, Ordering::Relaxed);
+        self.state
+            .mac_raw_scroll
+            .store(raw_continuous_scroll, Ordering::Relaxed);
+    }
+
     fn set_local_cursor_pos(&self, x: i32, y: i32) {
         let pt = CGPoint {
             x: x as f64,
@@ -665,6 +787,8 @@ impl InputCapture for MacInputCapture {
             let _ = handle.join();
         }
         let _ = self.state.remote.swap(false, Ordering::SeqCst);
+        self.state.mac_raw_gestures.store(false, Ordering::Relaxed);
+        self.state.mac_raw_scroll.store(false, Ordering::Relaxed);
         unsafe {
             CGAssociateMouseAndMouseCursorPosition(1);
         }
@@ -702,10 +826,19 @@ fn run_event_tap(state: Arc<CaptureState>, tx: mpsc::Sender<Result<()>>) {
             kCGEventKeyDown,
             kCGEventKeyUp,
             kCGEventFlagsChanged,
+            kCGEventRotate,
+            kCGEventBeginGesture,
+            kCGEventEndGesture,
             kCGEventScrollWheel,
             kCGEventOtherMouseDown,
             kCGEventOtherMouseUp,
             kCGEventOtherMouseDragged,
+            kCGEventGesture,
+            kCGEventMagnify,
+            kCGEventSwipe,
+            kCGEventSmartMagnify,
+            kCGEventQuickLook,
+            kCGEventPressure,
         ] {
             mask |= 1u64 << event_type;
         }
@@ -794,16 +927,16 @@ unsafe extern "C" fn event_tap_callback(
         return ptr::null_mut();
     }
 
-    let flags = unsafe { CGEventGetFlags(event) };
-    let mods = mac_flags_to_modifiers(flags);
-
-    // Panic hotkey must work even before remote mode is entered.
-    let keycode = unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
-    let logical = mac_keycode_to_logical(keycode);
+    // Panic hotkey and focus-slot hotkeys must work even before remote mode is entered.
     if event_type == kCGEventKeyDown {
-        if let Some(key) = logical {
+        let flags = unsafe { CGEventGetFlags(event) };
+        let mods = mac_flags_to_modifiers(flags);
+        let keycode = unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
+        if let Some(key) = mac_keycode_to_logical(keycode) {
             if is_panic_hotkey(key, mods) {
                 state.remote.store(false, Ordering::SeqCst);
+                state.mac_raw_gestures.store(false, Ordering::Relaxed);
+                state.mac_raw_scroll.store(false, Ordering::Relaxed);
                 unsafe {
                     CGAssociateMouseAndMouseCursorPosition(1);
                 }
@@ -879,6 +1012,30 @@ unsafe extern "C" fn event_tap_callback(
             let is_continuous = unsafe {
                 CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous)
             } != 0;
+            let scroll_phase =
+                unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventScrollPhase) };
+            let momentum_phase =
+                unsafe { CGEventGetIntegerValueField(event, kCGScrollWheelEventMomentumPhase) };
+
+            // For Mac-to-Mac continuous trackpad scrolling (including zero-delta
+            // MayBegin/Began/Ended/Cancelled phase markers that drive two-finger
+            // back/forward swipe and elastic rubber-banding), forward the full
+            // CGEvent losslessly when scroll inversion is not requested.
+            if state.mac_raw_scroll.load(Ordering::Relaxed)
+                && (is_continuous || scroll_phase != 0 || momentum_phase != 0)
+            {
+                if let Some(data_base64) = serialize_cg_event(event) {
+                    state.emit(
+                        InputEvent::MacRawEvent {
+                            event_type: kCGEventScrollWheel,
+                            data_base64,
+                        },
+                        false,
+                    );
+                    return ptr::null_mut();
+                }
+            }
+
             let pt_dy = unsafe {
                 CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1)
             } as i32;
@@ -952,44 +1109,78 @@ unsafe extern "C" fn event_tap_callback(
             state.emit(InputEvent::MouseButton { button, down }, false);
             ptr::null_mut()
         }
-        kCGEventKeyDown | kCGEventKeyUp => match logical {
-            Some(key) => {
-                let down = event_type == kCGEventKeyDown;
-                if down && key == LogicalKey::Escape && mods.is_empty() && state.record_esc_tap() {
-                    state.remote.store(false, Ordering::SeqCst);
-                    unsafe {
-                        CGAssociateMouseAndMouseCursorPosition(1);
-                    }
-                    state.show_cursor_if_needed();
-                    state.emit(InputEvent::LeaveFocus, false);
-                    return ptr::null_mut();
-                }
-                state.emit(InputEvent::Key { key, down, mods }, true);
-                ptr::null_mut()
-            }
-            None => event,
-        },
-        kCGEventFlagsChanged => match logical {
-            Some(key) => {
-                let mut map = state.modifier_down.lock();
-                let was_down = map.get(&keycode).copied().unwrap_or(false);
-                let down = match mac_modifier_flag(key) {
-                    Some(flag) => {
-                        if (flags & flag) == 0 {
-                            false
-                        } else {
-                            !was_down
+        kCGEventKeyDown | kCGEventKeyUp => {
+            let flags = unsafe { CGEventGetFlags(event) };
+            let mods = mac_flags_to_modifiers(flags);
+            let keycode =
+                unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
+            match mac_keycode_to_logical(keycode) {
+                Some(key) => {
+                    let down = event_type == kCGEventKeyDown;
+                    if down
+                        && key == LogicalKey::Escape
+                        && mods.is_empty()
+                        && state.record_esc_tap()
+                    {
+                        state.remote.store(false, Ordering::SeqCst);
+                        state.mac_raw_gestures.store(false, Ordering::Relaxed);
+                        state.mac_raw_scroll.store(false, Ordering::Relaxed);
+                        unsafe {
+                            CGAssociateMouseAndMouseCursorPosition(1);
                         }
+                        state.show_cursor_if_needed();
+                        state.emit(InputEvent::LeaveFocus, false);
+                        return ptr::null_mut();
                     }
-                    None => !was_down,
-                };
-                map.insert(keycode, down);
-                drop(map);
-                state.emit(InputEvent::Key { key, down, mods }, true);
-                ptr::null_mut()
+                    state.emit(InputEvent::Key { key, down, mods }, true);
+                    ptr::null_mut()
+                }
+                None => event,
             }
-            None => event,
-        },
+        }
+        kCGEventFlagsChanged => {
+            let flags = unsafe { CGEventGetFlags(event) };
+            let mods = mac_flags_to_modifiers(flags);
+            let keycode =
+                unsafe { CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) } as u16;
+            match mac_keycode_to_logical(keycode) {
+                Some(key) => {
+                    let mut map = state.modifier_down.lock();
+                    let was_down = map.get(&keycode).copied().unwrap_or(false);
+                    let down = match mac_modifier_flag(key) {
+                        Some(flag) => {
+                            if (flags & flag) == 0 {
+                                false
+                            } else {
+                                !was_down
+                            }
+                        }
+                        None => !was_down,
+                    };
+                    map.insert(keycode, down);
+                    drop(map);
+                    state.emit(InputEvent::Key { key, down, mods }, true);
+                    ptr::null_mut()
+                }
+                None => event,
+            }
+        }
+        t if is_mac_gesture_event_type(t) => {
+            if state.mac_raw_gestures.load(Ordering::Relaxed) {
+                if let Some(data_base64) = serialize_cg_event(event) {
+                    state.emit(
+                        InputEvent::MacRawEvent {
+                            event_type: t,
+                            data_base64,
+                        },
+                        false,
+                    );
+                }
+            }
+            // Swallow local trackpad gestures while controlling a remote host so
+            // multi-finger swipes/pinches do not misfire on the local Mac.
+            ptr::null_mut()
+        }
         _ => event,
     }
 }
@@ -1030,6 +1221,64 @@ impl ClickTracker {
     }
 }
 
+/// Maps sender uptime timestamps into the local Mac's `CLOCK_UPTIME_RAW`
+/// domain while preserving exact inter-event hardware spacing across bursty
+/// network arrivals so macOS gesture velocity & scroll inertia stay authentic.
+#[derive(Default)]
+struct TimestampMapper {
+    anchor_remote: u64,
+    anchor_local: u64,
+    last_mapped: u64,
+    last_at: Option<Instant>,
+}
+
+impl TimestampMapper {
+    fn reset(&mut self) {
+        self.anchor_remote = 0;
+        self.anchor_local = 0;
+        self.last_mapped = 0;
+        self.last_at = None;
+    }
+
+    fn map(&mut self, remote_ts: u64, local_now: u64) -> u64 {
+        let now = Instant::now();
+        if remote_ts == 0 {
+            self.reset();
+            self.last_mapped = local_now;
+            self.last_at = Some(now);
+            return local_now;
+        }
+        let stale = self
+            .last_at
+            .map(|at| at.elapsed() > Duration::from_millis(400))
+            .unwrap_or(true);
+        if stale || self.anchor_remote == 0 || remote_ts < self.anchor_remote {
+            self.anchor_remote = remote_ts;
+            self.anchor_local = local_now;
+            let mapped = local_now.max(self.last_mapped);
+            self.last_mapped = mapped;
+            self.last_at = Some(now);
+            return mapped;
+        }
+        let delta = remote_ts.saturating_sub(self.anchor_remote);
+        let candidate = self.anchor_local.saturating_add(delta);
+        const MAX_BEHIND_NS: u64 = 80_000_000;
+        let mapped = if candidate > local_now || candidate.saturating_add(MAX_BEHIND_NS) < local_now
+        {
+            // Re-anchor to the lower-latency path (or recover from long stall)
+            // while never emitting future or backwards timestamps.
+            self.anchor_remote = remote_ts;
+            self.anchor_local = local_now;
+            local_now.max(self.last_mapped)
+        } else {
+            candidate.max(self.last_mapped)
+        };
+        self.last_mapped = mapped;
+        self.last_at = Some(now);
+        mapped
+    }
+}
+
 #[derive(Default)]
 struct InjectorState {
     held: Mutex<BTreeMap<LogicalKey, ModifierMask>>,
@@ -1037,6 +1286,7 @@ struct InjectorState {
     held_buttons: Mutex<u8>,
     last_cursor: Mutex<Option<(CGPoint, Instant)>>,
     click_tracker: Mutex<ClickTracker>,
+    timestamp_mapper: Mutex<TimestampMapper>,
 }
 
 pub struct MacInputInjector {
@@ -1256,6 +1506,35 @@ impl MacInputInjector {
         }
     }
 
+    fn inject_mac_raw_event(&self, expected_type: u32, data_base64: &str) {
+        let Some(event) = deserialize_mac_raw_event(expected_type, data_base64) else {
+            tracing::debug!(
+                event_type = expected_type,
+                "ignoring invalid or unsupported macOS raw event payload"
+            );
+            return;
+        };
+        let loc = self.active_cursor_point();
+        let now_ns = uptime_ns();
+        unsafe {
+            let remote_ts = CGEventGetTimestamp(event);
+            let mapped_ts = self.state.timestamp_mapper.lock().map(remote_ts, now_ns);
+            CGEventSetLocation(event, loc);
+            CGEventSetTimestamp(event, mapped_ts);
+            // Clear sender-local target/window routing fields so WindowServer
+            // hit-tests cleanly against the receiving Mac's window at `loc`.
+            CGEventSetIntegerValueField(event, kCGEventTargetProcessSerialNumber, 0);
+            CGEventSetIntegerValueField(event, kCGEventTargetUnixProcessID, 0);
+            CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, 0);
+            CGEventSetIntegerValueField(
+                event,
+                kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+                0,
+            );
+            Self::post(event);
+        }
+    }
+
     fn release_all_inputs(&self) {
         let held: Vec<(LogicalKey, ModifierMask)> = {
             let mut h = self.state.held.lock();
@@ -1287,6 +1566,7 @@ impl MacInputInjector {
             }
         }
         *self.state.last_cursor.lock() = None;
+        self.state.timestamp_mapper.lock().reset();
     }
 }
 
@@ -1352,6 +1632,12 @@ impl InputInjector for MacInputInjector {
                     }
                 }
             },
+            InputEvent::MacRawEvent {
+                event_type,
+                data_base64,
+            } => {
+                self.inject_mac_raw_event(*event_type, data_base64);
+            }
             InputEvent::Key { key, down, mods } => {
                 self.inject_key(*key, *down, *mods);
             }
@@ -1462,5 +1748,93 @@ mod tests {
                 CFRelease(src as CFTypeRef);
             }
         }
+    }
+
+    #[test]
+    fn mac_raw_event_round_trips_phased_scroll_and_gesture_events() {
+        unsafe {
+            let src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+            let scroll =
+                CGEventCreateScrollWheelEvent2(src, kCGScrollEventUnitPixel, 2, -18, 9, 0);
+            assert!(!scroll.is_null());
+            CGEventSetIntegerValueField(scroll, kCGScrollWheelEventScrollPhase, 2);
+            CGEventSetIntegerValueField(scroll, kCGScrollWheelEventMomentumPhase, 1);
+
+            let encoded = serialize_cg_event(scroll).expect("serialize phased scroll");
+            CFRelease(scroll as CFTypeRef);
+
+            let rebuilt = deserialize_mac_raw_event(kCGEventScrollWheel, &encoded)
+                .expect("deserialize phased scroll");
+            assert_eq!(CGEventGetType(rebuilt), kCGEventScrollWheel);
+            assert_eq!(
+                CGEventGetIntegerValueField(rebuilt, kCGScrollWheelEventIsContinuous),
+                1
+            );
+            assert_eq!(
+                CGEventGetIntegerValueField(rebuilt, kCGScrollWheelEventPointDeltaAxis1),
+                -18
+            );
+            assert_eq!(
+                CGEventGetIntegerValueField(rebuilt, kCGScrollWheelEventPointDeltaAxis2),
+                9
+            );
+            assert_eq!(
+                CGEventGetIntegerValueField(rebuilt, kCGScrollWheelEventScrollPhase),
+                2
+            );
+            assert_eq!(
+                CGEventGetIntegerValueField(rebuilt, kCGScrollWheelEventMomentumPhase),
+                1
+            );
+            CFRelease(rebuilt as CFTypeRef);
+
+            // Type 29 (NSEventTypeGesture) round-trip preserves private gesture fields.
+            let gesture = CGEventCreate(src);
+            assert!(!gesture.is_null());
+            CGEventSetType(gesture, kCGEventGesture);
+            CGEventSetIntegerValueField(gesture, 55, kCGEventGesture as i64);
+            CGEventSetIntegerValueField(gesture, 110, 8);
+            let g_encoded = serialize_cg_event(gesture).expect("serialize gesture");
+            CFRelease(gesture as CFTypeRef);
+
+            let g_rebuilt =
+                deserialize_mac_raw_event(kCGEventGesture, &g_encoded).expect("deserialize gesture");
+            assert_eq!(CGEventGetType(g_rebuilt), kCGEventGesture);
+            assert_eq!(CGEventGetIntegerValueField(g_rebuilt, 55), kCGEventGesture as i64);
+            assert_eq!(CGEventGetIntegerValueField(g_rebuilt, 110), 8);
+            CFRelease(g_rebuilt as CFTypeRef);
+
+            // Disallowed event types (e.g. forged keyboard event) and type mismatches are rejected.
+            assert!(deserialize_mac_raw_event(kCGEventMagnify, &g_encoded).is_none());
+            let key_ev = CGEventCreateKeyboardEvent(src, 0, 1);
+            let key_encoded = serialize_cg_event(key_ev).expect("serialize key");
+            CFRelease(key_ev as CFTypeRef);
+            assert!(deserialize_mac_raw_event(kCGEventKeyDown, &key_encoded).is_none());
+            assert!(deserialize_mac_raw_event(kCGEventGesture, &key_encoded).is_none());
+
+            if !src.is_null() {
+                CFRelease(src as CFTypeRef);
+            }
+        }
+    }
+
+    #[test]
+    fn timestamp_mapper_preserves_inter_event_spacing_across_bursts() {
+        let mut mapper = TimestampMapper::default();
+        // First event anchors remote clock (1_000_000_000) to local clock (5_000_000_000).
+        let t1 = mapper.map(1_000_000_000, 5_000_000_000);
+        assert_eq!(t1, 5_000_000_000);
+
+        // Two events arrive batched 0.01ms apart locally, but were 8ms apart on the sender's trackpad.
+        let t2 = mapper.map(1_008_000_000, 5_018_000_000);
+        let t3 = mapper.map(1_016_000_000, 5_018_010_000);
+        assert_eq!(t2 - t1, 8_000_000);
+        assert_eq!(t3 - t2, 8_000_000);
+        assert!(t3 <= 5_018_010_000);
+
+        // If a packet arrives faster than the initial anchor, it clamps & re-anchors monotonically.
+        let t4 = mapper.map(1_024_000_000, 5_020_000_000);
+        assert_eq!(t4, 5_020_000_000);
+        assert!(t4 >= t3);
     }
 }
